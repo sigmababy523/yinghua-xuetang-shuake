@@ -1,0 +1,19 @@
+{
+  "global": {
+    "target": 0.92,
+    "poll": 1.0,
+    "report": 20.0,
+    "concurrency": 8,
+    "autostart": false
+  },
+  "accounts": [
+    {
+      "name": "我的刷课号",
+      "base_url": "https://platform.example.com",
+      "school_id": 0,
+      "username": "your-student-id",
+      "password_enc": "首次运行后由程序写入，不要手填",
+      "enabled": true
+    }
+  ]
+}

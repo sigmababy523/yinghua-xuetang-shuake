@@ -1,0 +1,29 @@
+# 运行产物
+config.json
+config.json.bak
+config.json.tmp
+logs/
+reports/
+.profile/
+*.log
+
+# 构建与发布
+dist/
+build/
+release/
+*.spec
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 虚拟环境
+.venv/
+venv/
+env/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>英华学堂刷课工具</title>
+<link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+<div class="app">
+  <header class="titlebar">
+    <div class="drag pywebview-drag-region" title="拖动这里移动窗口"></div>
+    <div class="brand">
+      <svg class="mark" viewBox="0 0 20 20" aria-hidden="true"><rect x=".5" y=".5" width="19" height="19" rx="5.5" fill="none" stroke="currentColor" stroke-opacity=".3"/><path d="M7.6 6.3 13.8 10l-6.2 3.7z" fill="currentColor"/></svg>
+      <span>英华学堂刷课工具</span>
+    </div>
+    <div class="spacer"></div>
+    <button class="link" id="btnLogToggle" aria-expanded="true">日志</button>
+    <button class="icon-btn" id="btnSettings" title="设置" aria-label="设置">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.6 5h10.8M2.6 11h10.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><circle cx="6" cy="5" r="1.8" fill="var(--panel)" stroke="currentColor" stroke-width="1.3"/><circle cx="10.4" cy="11" r="1.8" fill="var(--panel)" stroke="currentColor" stroke-width="1.3"/></svg>
+    </button>
+    <div class="winctl">
+      <button class="wc" id="btnMin" title="最小化" aria-label="最小化"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.6 6h6.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg></button>
+      <button class="wc" id="btnMax" title="最大化" aria-label="最大化"><svg viewBox="0 0 12 12" aria-hidden="true"><rect x="2.7" y="2.7" width="6.6" height="6.6" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.1"/></svg></button>
+      <button class="wc close" id="btnClose" title="收进托盘" aria-label="收进托盘"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3.2 3.2l5.6 5.6M8.8 3.2l-5.6 5.6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg></button>
+    </div>
+  </header>
+
+  <div class="accstrip">
+    <span class="accstrip-t">账号</span>
+    <div class="chips" id="chips"></div>
+    <button class="btn add-chip" id="btnAddAcc">＋ 添加账号</button>
+  </div>
+
+  <main class="stage">
+    <header class="hero">
+      <div class="hero-text">
+        <p class="kicker" id="heroKicker">网课加速</p>
+        <h1 class="hero-title" id="heroTitle">准备好了</h1>
+        <p class="hero-sub" id="heroSub">还没有账号</p>
+      </div>
+      <div class="hero-act">
+        <button class="btn big" id="btnStart">开始刷课</button>
+        <button class="btn" id="btnStop" hidden>停止</button>
+      </div>
+    </header>
+    <p class="meta" id="meta">墙钟 00:00:00 · 学时 0.0h · 压缩 —</p>
+    <div class="board-wrap"><section class="courses" id="board" tabindex="-1"></section></div>
+  </main>
+
+  <aside class="logpane" id="logpane" aria-label="运行日志">
+    <header class="logpane-h">
+      <span>运行日志</span>
+      <label class="sr" for="logFilter">日志级别</label>
+      <select id="logFilter" class="mini">
+        <option value="all">全部</option><option value="info">信息</option><option value="warn">警告</option>
+        <option value="error">错误</option><option value="success">完成</option><option value="debug">详细</option>
+      </select>
+      <button class="icon-btn sm" id="btnLogClear" title="清空视图" aria-label="清空日志视图">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 4.5h9M6.5 4.5V3h3v1.5M5 4.5l.5 8.5h5l.5-8.5" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/></svg>
+      </button>
+    </header>
+    <div class="logpane-b" id="logList" role="log" aria-label="运行日志"><p class="log-empty">还没有日志</p></div>
+  </aside>
+</div>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<datalist id="urlList"></datalist>
+
+<div class="sheet" id="settings" aria-hidden="true" role="dialog" aria-label="设置">
+  <div class="sheet-box" tabindex="-1">
+    <header class="sheet-h"><h2>设置</h2>
+      <button class="icon-btn" id="btnCloseSettings" aria-label="关闭设置"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg></button>
+    </header>
+    <div class="sheet-b">
+      <section class="block">
+        <h3>同时开几节</h3>
+        <div class="speed">
+          <input type="range" id="optConc" min="1" max="99" step="1" value="8" aria-label="同时开几节" aria-describedby="concHelp">
+          <output id="valConc" for="optConc">8</output>
+        </div>
+        <p class="note" id="concHelp">一次同时开多少个节点在计时。数字越大整门课越快，但对平台的请求也越密：<b>8–16</b> 是稳的区间，<b>30 以上</b>开始容易被限速或踢登录，<b>99</b> 是上限。被限速了就往回降，不用重启。</p>
+        <p class="note">改了立刻生效，从下一节开始按新值调度；已经在跑的那几节不受影响。</p>
+      </section>
+      <section class="block">
+        <h3>工具</h3>
+        <div class="tools"><button class="btn" id="btnScan">只读扫描</button><button class="btn" id="btnExport">导出报告</button></div>
+        <p class="note">只读扫描只登录并列出每门课还剩几节、锁住几节，不提交任何学时；导出报告把当前状态写成 reports 下的 JSON 和 CSV。</p>
+      </section>
+      <section class="block">
+        <h3>关于</h3>
+        <p class="note" id="aboutText">英华学堂刷课工具</p>
+        <p class="note">账号和密码只存在这台电脑的 <code>config.json</code> 里，用 Windows DPAPI 加密，只有当前 Windows 账户能解开。把 exe 发给别人，他们看到的是空账号列表，各自填各自的。</p>
+        <p class="note license">仅供个人学习使用，禁止商用。</p>
+      </section>
+    </div>
+    <footer class="sheet-f"><span class="spacer"></span><button class="btn" id="btnCloseSettings2">关闭</button></footer>
+  </div>
+</div>
+
+<div class="sheet" id="accounts" aria-hidden="true" role="dialog" aria-label="账号">
+  <div class="sheet-box" tabindex="-1">
+    <header class="sheet-h"><h2>账号</h2>
+      <button class="icon-btn" id="btnCloseAccounts" aria-label="关闭账号"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg></button>
+    </header>
+    <div class="sheet-b">
+      <p class="note">备注名随便起，只在本机显示；学号密码是登录教务平台用的。名字以后随时能改。密码只存这台电脑，换台机器要重新填。</p>
+      <div class="accounts" id="accountList"></div>
+      <button class="btn add-account" id="btnAddAccount">＋ 新增账号</button>
+    </div>
+    <footer class="sheet-f"><span class="spacer"></span><button class="btn" id="btnAccCancel">取消</button><button class="btn primary" id="btnAccSave">保存</button></footer>
+  </div>
+</div>
+<script src="/assets/app.js"></script>
+</body>
+</html>

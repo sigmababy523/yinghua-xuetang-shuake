@@ -1,0 +1,359 @@
+# -*- coding: utf-8 -*-
+"""调度引擎：贪心并行 + 学时补报 + 达标收线。单节时限=真实时间，只能靠并行变快。"""
+from __future__ import annotations
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+
+from .events import EventBus
+from .models import (DONE, DONE_STATE, FAILED, IDLE, LOCKED, OPENING, RUNNING,
+                     Account, Course, Node, Stats, now)
+from .platform import LOCK_CODE, AuthFailed, Locked, Platform, PlatformError, Transport, progress_of
+from .store import Config
+
+LOCK_BACKOFF_MAX, MAX_FAILS = 60.0, 5
+
+
+def lock_delay(locks: int) -> float:
+    return min(8.0 * (2 ** max(locks - 1, 0)), LOCK_BACKOFF_MAX)
+
+
+class Engine:
+    def __init__(self, cfg: Config, bus: EventBus) -> None:
+        self.cfg, self.bus = cfg, bus
+        self._lock, self._stop, self._pause = threading.RLock(), threading.Event(), threading.Event()
+        self._threads: list[threading.Thread] = []
+        self._pool: ThreadPoolExecutor | None = None
+        self._plats: dict[str, Platform] = {}
+        self.accounts: list[Account] = []
+        self.items: list[tuple[Account, Course, Node]] = []
+        self.stats = Stats()
+        self.mode, self.dry, self.error = "idle", False, ""
+        self._target, self._report, self._poll, self._conc = cfg.target, cfg.report, cfg.poll, cfg.concurrency
+
+    @property
+    def running(self) -> bool:
+        return self.mode in ("running", "paused", "stopping")
+
+    def options(self) -> dict[str, Any]:
+        return {"target": self._target, "report": self._report, "poll": self._poll, "concurrency": self._conc}
+
+    def set_options(self, opts: dict[str, Any]) -> dict[str, Any]:
+        spec = {"target": (float, .80, .999), "report": (float, 5.0, 120.0),
+                "poll": (float, .5, 10.0), "concurrency": (int, 1, 99)}
+        with self._lock:
+            for k, (cast, lo, hi) in spec.items():
+                if k in opts:
+                    try:
+                        setattr(self, "_conc" if k == "concurrency" else "_" + k, min(max(cast(opts[k]), lo), hi))
+                    except (TypeError, ValueError):
+                        pass
+        self.cfg.global_cfg.update(self.options())
+        try:
+            self.cfg.save()
+        except Exception:
+            pass
+        return self.options()
+
+    def start(self, dry: bool = False, only: list[str] | None = None) -> dict[str, Any]:
+        with self._lock:
+            if self.running: return {"ok": False, "error": "引擎已在运行"}
+            if not self.cfg.accounts: return {"ok": False, "error": "还没有配置账号"}
+            picked = [a for a in self.cfg.accounts if a.get("username") in set(only)] if only is not None \
+                else [a for a in self.cfg.accounts if a.get("enabled", True)]
+            picked = picked or list(self.cfg.accounts)
+            self._stop.clear(); self._pause.clear()
+            self.dry, self.mode, self.error = dry, "running", ""
+            self._plats.clear()
+            self.accounts = [Account(username=a.get("username", ""), base_url=a.get("base_url", ""),
+                                     school_id=int(a.get("school_id") or 0), password=a.get("password", ""),
+                                     name=str(a.get("name") or "")) for a in picked]
+            self.items, self.stats = [], Stats(started_at=now())
+            self._pool = None if dry else ThreadPoolExecutor(max_workers=99, thread_name_prefix="mooc-step")
+            self.bus.info(f"{'只读扫描' if dry else '加速执行'}启动 · 目标 {self._target*100:.0f}% · "
+                          f"补报 {self._report:.0f}s · 并发 {self._conc} · 账号 {len(self.accounts)}", scope="引擎")
+            workers = [threading.Thread(target=self._discover, args=(a,), daemon=True) for a in self.accounts]
+            if not dry: workers.append(threading.Thread(target=self._scheduler, daemon=True, name="scheduler"))
+            self._threads = []
+            for t in workers:
+                t.start(); self._threads.append(t)
+            return {"ok": True}
+
+    def pause(self) -> dict[str, Any]:
+        if self.mode != "running": return {"ok": False, "error": "当前不在运行"}
+        self._pause.set(); self.mode = "paused"
+        self.bus.warn("已暂停：进行中的请求会收尾，之后不再发起新动作", scope="引擎")
+        return {"ok": True}
+
+    def resume(self) -> dict[str, Any]:
+        if self.mode != "paused": return {"ok": False, "error": "当前没有暂停"}
+        self._pause.clear(); self.mode = "running"
+        self.bus.info("继续执行", scope="引擎")
+        return {"ok": True}
+
+    def stop(self, hard: bool = False) -> dict[str, Any]:
+        with self._lock:
+            if not self.running: return {"ok": False, "error": "引擎未运行"}
+            self.mode = "stopping"; self._stop.set(); self._pause.clear()
+        if hard:
+            pool, self._pool = self._pool, None
+            if pool is not None:
+                try: pool.shutdown(wait=False, cancel_futures=True)
+                except Exception: pass
+        self._shutdown_pool(final_status="idle")
+        self.bus.info("已停止" + ("（硬停）" if hard else "（软停）"), scope="引擎")
+        return {"ok": True}
+
+    def _shutdown_pool(self, final_status: str = "idle", join: bool = True) -> None:
+        pool, self._pool = self._pool, None
+        if pool is not None:
+            try: pool.shutdown(wait=True, cancel_futures=True)
+            except Exception: pass
+        if join:
+            for t in list(self._threads):
+                if t is not threading.current_thread(): t.join(timeout=5.0)
+        with self._lock:
+            self.mode = "idle"; self.stats.stopped_at = now()
+            for a in self.accounts:
+                if a.status in ("running", "logging", "paused"): a.status = final_status
+
+    def _plat(self, acct: Account) -> Platform:
+        p = self._plats.get(acct.username)
+        if p is None: p = self._plats[acct.username] = Platform(acct.base_url, stop_event=self._stop)
+        return p
+
+    def _discover(self, acct: Account) -> None:
+        backoff = 5.0
+        while not self._stop.is_set():
+            acct.status, acct.error = "logging", ""
+            self.bus.info("登录中…", scope=acct.username)
+            try:
+                plat = self._plat(acct)
+                if not plat.token: plat.login(acct.username, acct.password, acct.school_id)
+                acct.login_at, acct.status = now(), "running"
+                self.bus.success("登录成功", scope=acct.username)
+                return self._load_courses(acct, plat)
+            except AuthFailed as e:
+                acct.status, acct.error = "error", f"登录被拒: {e}"
+                return self.bus.error(f"登录失败：{e}", scope=acct.username)
+            except Exception as e:  # noqa: BLE001
+                acct.status, acct.error = "error", str(e)
+                self.bus.error(f"{e}", scope=acct.username)
+                if self.dry or self._stop.is_set(): return
+                self.bus.warn(f"{backoff:.0f} 秒后重试登录", scope=acct.username)
+                if self._stop.wait(backoff): return
+                backoff = min(backoff * 2, 120.0)
+
+    def _load_courses(self, acct: Account, plat: Platform) -> None:
+        raw_courses = plat.courses()
+        self.bus.info(f"在学课程 {len(raw_courses)} 门", scope=acct.username)
+        loaded: list[Course] = []
+        for raw in raw_courses:
+            cid = int(raw.get("id") or 0)
+            if not cid: continue
+            course = Course(id=cid, name=str(raw.get("name") or cid), progress=float(raw.get("progress") or 0),
+                            state=str(raw.get("state") or ""), progress_text=str(raw.get("progress1") or ""))
+            finished = course.progress >= 0.999 or course.state == DONE_STATE
+            try:
+                videos = plat.videos(cid)
+            except (Transport, PlatformError) as e:
+                course.error = str(e)
+                self.bus.warn(f"《{course.name}》章节拉取失败：{e}", scope=acct.username)
+                with self._lock: acct.courses.append(course)
+                continue
+            for v in videos:
+                try: dur = int(float(v.get("videoDuration") or v.get("duration") or 0))
+                except (TypeError, ValueError): dur = 0
+                node = Node(id=int(v.get("id") or 0), name=str(v.get("name") or ""),
+                            chapter=str(v.get("_chapter") or ""), dur=dur)
+                if finished: node.state, node.p = DONE, 1.0
+                course.nodes.append(node)
+            course.loaded = True
+            loaded.append(course)
+            with self._lock:
+                acct.courses.append(course)
+                self.items.extend((acct, course, n) for n in course.nodes)
+            tag = f"已完成，{len(course.nodes)} 节跳过" if finished else f"{len(course.nodes)} 节，进度 {course.progress*100:.0f}%"
+            self.bus.info(f"《{course.name}》{tag}", scope=acct.username)
+        with self._lock:
+            self.stats.credit_baseline = sum(n.estimate() for _, _, n in self.items)
+            self.stats.nodes_total = sum(len(c.nodes) for c in acct.courses)
+            pending = sum(n.state != DONE for c in acct.courses for n in c.nodes)
+        if self.dry:
+            self._report_plan(acct, loaded)
+            with self._lock:
+                if all(a.status in ("idle", "error", "done") for a in self.accounts):
+                    self.stats.stopped_at = now(); self._stop.set(); self.mode = "idle"
+                    self.stats.credit_baseline = sum(n.estimate() for _, _, n in self.items)
+            return
+        if pending == 0:
+            acct.status = "done"; self.bus.success("全部课程已完成", scope=acct.username)
+        else:
+            self.bus.info(f"待处理节点 {pending} 个，开始贪心并行", scope=acct.username)
+
+    def _report_plan(self, acct: Account, courses: list[Course]) -> None:
+        for c in courses:
+            left = sum(n.state != DONE for n in c.nodes)
+            self.bus.info(f"《{c.name}》待学 {left} 节 / 共 {len(c.nodes)} 节，"
+                          f"1:1 口径还需 {c.remain_seconds(self._target)/60:.1f} 分钟", scope=acct.username)
+        acct.status = "idle"
+
+    def _scheduler(self) -> None:
+        self.bus.info("调度器就绪", scope="引擎")
+        while not self._stop.is_set():
+            try:
+                if self._pause.is_set(): self._stop.wait(0.2); continue
+                ts, pool = now(), self._pool
+                if pool is None: break
+                with self._lock: items = list(self.items)
+                inflight, dispatched = sum(n.in_flight for _, _, n in items), 0
+                for acct, course, node in items:
+                    if self._stop.is_set() or inflight >= self._conc: break
+                    if node.state in (DONE, FAILED) or node.in_flight or ts < node.next_at: continue
+                    node.in_flight = True; inflight += 1
+                    pool.submit(self._step, acct, course, node); dispatched += 1
+                if dispatched == 0: self._check_finished()
+                self._stop.wait(self._poll)
+            except Exception as e:  # noqa: BLE001
+                self.bus.error(f"调度异常：{e}", scope="引擎"); self._stop.wait(1.0)
+        self.bus.info("调度器退出", scope="引擎")
+
+    def _check_finished(self) -> None:
+        with self._lock:
+            if any(n.state not in (DONE, FAILED) for _, _, n in self.items) \
+                    or any(a.status in ("logging", "running") for a in self.accounts) or self.mode != "running":
+                return
+            self.mode = "stopping"; self._stop.set()
+        self.bus.success("所有节点已到收线阈值，引擎收工", scope="引擎")
+        threading.Thread(target=self._shutdown_pool, kwargs={"final_status": "done"}, daemon=True).start()
+
+    def _mark_locked(self, node: Node, ts: float) -> None:
+        node.locks += 1; node.state, node.msg = LOCKED, "未解锁"
+        node.next_at = ts + lock_delay(node.locks)
+
+    def _step(self, acct: Account, course: Course, node: Node) -> None:
+        plat, ts = self._plat(acct), now()
+        where = {"scope": acct.username, "course": course.name, "node": node.name}
+        try:
+            if node.state in (IDLE, LOCKED) or not node.opened_at:
+                try:
+                    p, st, dur = progress_of(plat.node_info(node.id))
+                except Locked:
+                    first = node.locks == 0; self._mark_locked(node, ts)
+                    if first: self.bus.info(f"《{course.name}》{node.name} 未解锁，转入退避", **where)
+                    return
+                node.p = p
+                if dur: node.dur = dur
+                if st == DONE_STATE or p >= self._target: return self._mark_done(acct, course, node, p)
+                base = max(int(node.dur * p), 1)
+                code, msg, sid = plat.submit(node.id, 0, base)
+                if code == LOCK_CODE: return self._mark_locked(node, ts)
+                if code != 0: return self._fail(acct, course, node, msg)
+                node.state, node.sid, node.origin = OPENING, sid or node.sid, base
+                node.credited = max(node.credited, base)
+                node.opened_at, node.next_at = ts, ts + self._report
+                node.finish_checks, node.msg = 0, ""
+                self.bus.emit("debug", f"开表 dur={node.dur}s 起点={base}s", **where)
+                return
+            elapsed = ts - node.opened_at
+            want = int(min(node.origin + elapsed, node.dur) if node.dur else node.origin + elapsed)
+            target_sec = int(node.dur * self._target) if node.dur else 0
+            if want > node.credited:
+                code, msg, sid = plat.submit(node.id, node.sid, want)
+                if code == LOCK_CODE: return self._mark_locked(node, ts)
+                if code != 0: return self._fail(acct, course, node, msg)
+                node.sid, node.credited, node.msg = sid or node.sid, want, msg
+            node.state = RUNNING
+            near_target = bool(target_sec) and want >= target_sec - 1
+            past_end = bool(node.dur) and elapsed > node.dur * 1.5
+            if not node.dur or near_target or past_end:
+                p, st, _ = progress_of(plat.node_info(node.id))
+                node.p = p
+                if st == DONE_STATE or p >= self._target: return self._mark_done(acct, course, node, p)
+                if past_end: return self._fail(acct, course, node, "服务端未确认完成，可能被限速")
+                if near_target:
+                    node.finish_checks += 1
+                    node.next_at = ts + min(2.0 * (2 ** min(node.finish_checks - 1, 3)), 15.0)
+                    return
+            node.next_at = ts + self._report
+        except Locked:
+            self._mark_locked(node, ts)
+        except (Transport, PlatformError) as e:
+            self._fail(acct, course, node, str(e))
+        except Exception as e:  # noqa: BLE001
+            self._fail(acct, course, node, f"{type(e).__name__}: {e}")
+        finally:
+            node.in_flight = False
+
+    def _mark_done(self, acct: Account, course: Course, node: Node, p: float) -> None:
+        node.state, node.p = DONE, max(p, node.p)
+        node.credited, node.finished_at, node.msg = max(node.credited, node.estimate()), now(), ""
+        wake = now() + 2.0
+        with self._lock:
+            for _, c2, n2 in self.items:
+                if c2.id == course.id and n2.state == LOCKED:
+                    n2.locks = 0; n2.next_at = min(n2.next_at, wake)
+        left = sum(n.state != DONE for n in course.nodes)
+        self.bus.success(f"收线 {p*100:.0f}%" + (f" · 剩 {left} 节" if left else "，本课全部完成"),
+                         scope=acct.username, course=course.name, node=node.name)
+
+    def _fail(self, acct: Account, course: Course, node: Node, msg: str) -> None:
+        node.fails, node.msg = node.fails + 1, msg
+        if node.fails >= MAX_FAILS:
+            node.state, node.next_at = FAILED, float("inf")
+            return self.bus.error(f"连续失败 {node.fails} 次，放弃：{msg}",
+                                  scope=acct.username, course=course.name, node=node.name)
+        node.next_at = now() + min(5.0 * node.fails, 60.0)
+        self.bus.warn(f"第 {node.fails} 次失败：{msg}", scope=acct.username, course=course.name, node=node.name)
+
+    def retry_node(self, node_id: int) -> dict[str, Any]:
+        with self._lock:
+            for acct, course, node in self.items:
+                if node.id == node_id:
+                    node.state, node.fails, node.locks, node.next_at, node.msg = IDLE, 0, 0, 0.0, ""
+                    self.bus.info("手动重试", scope=acct.username, course=course.name, node=node.name)
+                    return {"ok": True}
+        return {"ok": False, "error": "未找到节点"}
+
+    def skip_course(self, course_id: int) -> dict[str, Any]:
+        with self._lock:
+            hit = False
+            for _, course, node in self.items:
+                if course.id == course_id and node.state != DONE:
+                    node.state, node.next_at, hit = DONE, float("inf"), True
+            if hit: self.bus.warn(f"课程 {course_id} 已手动跳过", scope="引擎")
+        return {"ok": hit}
+
+    def snapshot(self) -> dict[str, Any]:
+        ts = now()
+        with self._lock:
+            accounts = [a.to_dict(self._target, ts) for a in self.accounts]
+            nodes = [n for _, _, n in self.items]
+            s = self.stats
+            s.nodes_total = len(nodes)
+            s.nodes_done = sum(n.state == DONE for n in nodes)
+            s.nodes_running = sum(n.state in (RUNNING, OPENING) for n in nodes)
+            s.nodes_locked = sum(n.state == LOCKED for n in nodes)
+            s.nodes_failed = sum(n.state == FAILED for n in nodes)
+            credit = sum(n.estimate() for n in nodes)
+            s.credit_baseline = s.credit_baseline or credit
+            stats = s.to_dict(credit, ts)
+            eta_lo = eta_hi = 0
+            remain = need = have = 0.0
+            for a in self.accounts:
+                for c in a.courses:
+                    lo, hi, _ = c.eta(self._target, ts)
+                    eta_lo, eta_hi = max(eta_lo, lo), max(eta_hi, hi)
+                    for n in c.nodes:
+                        if n.dur:
+                            need += n.dur * self._target
+                            have += min(n.estimate(ts), n.dur * self._target)
+                            remain += n.remain_seconds(self._target, ts)
+        return {"ts": round(ts, 3),
+                "engine": {"mode": self.mode, "dry": self.dry, "running": self.running,
+                           "paused": self.mode == "paused", "error": self.error, **self.options()},
+                "stats": stats,
+                "eta": {"lo": int(eta_lo), "hi": int(eta_hi), "remain": int(remain),
+                        "finish_at": round(ts + eta_lo, 3) if eta_lo else 0,
+                        "progress": round(have / need, 4) if need else 0.0},
+                "accounts": accounts}
