@@ -1,14 +1,15 @@
 # -*- coding: utf-8 -*-
-"""英华学堂刷课工具 入口：本地 API + WebView2 窗口 + 托盘 + 单实例。关窗口=收进托盘。"""
+"""学习通和英华刷课工具 入口：本地 API + WebView2 窗口 + 托盘 + 单实例。关窗口=收进托盘。"""
 from __future__ import annotations
-import argparse, ctypes, os, sys, threading, time, webbrowser
+import argparse, ctypes, os, sys, threading, time
 from typing import Any
 
 from . import server as server_mod
 from .core.store import APP_NAME, APP_VERSION, LOG_DIR, PROFILE_DIR, ensure_dirs, single_instance
 from .server import create_server, state
 
-PORT_FILE = os.path.join(os.environ.get("TEMP") or LOG_DIR, "yinghuashuake.port")
+INSTANCE_KEY = f"Global\\YingHuaShuake_SingleInstance_{APP_VERSION.replace('.', '_')}"
+PORT_FILE = os.path.join(os.environ.get("TEMP") or LOG_DIR, f"yinghuashuake-{APP_VERSION}.port")
 GWL_STYLE, WS_THICKFRAME, WS_MINIMIZEBOX, WS_MAXIMIZEBOX = -16, 0x40000, 0x20000, 0x10000
 SW_MINIMIZE, SW_MAXIMIZE, SW_RESTORE = 6, 3, 9
 
@@ -60,6 +61,23 @@ def apply_window_style(window: Any) -> bool:
         u32.SetWindowPos(ctypes.c_void_p(hwnd), None, 0, 0, 0, 0, 0x0027)
         return True
     except Exception: return False
+
+
+def focus_existing_window() -> bool:
+    """第二实例启动时把已有桌面窗口拉到前面；绝不打开浏览器。"""
+    if os.name != "nt":
+        return False
+    try:
+        u32 = ctypes.windll.user32
+        u32.FindWindowW.restype = ctypes.c_void_p
+        hwnd = u32.FindWindowW(None, f"{APP_NAME} · {APP_VERSION}")
+        if not hwnd:
+            return False
+        u32.ShowWindow(ctypes.c_void_p(hwnd), SW_RESTORE)
+        u32.SetForegroundWindow(ctypes.c_void_p(hwnd))
+        return True
+    except Exception:
+        return False
 
 
 def _is_maximized(hwnd: int) -> bool:
@@ -233,11 +251,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.config:
         from .core import store as store_mod
         store_mod.CONFIG_PATH = os.path.abspath(args.config)
-    if not args.no_single and not single_instance():
-        try:
-            with open(PORT_FILE, encoding="utf-8") as f: p = f.read().strip()
-            if p: webbrowser.open(f"http://127.0.0.1:{p}/")
-        except OSError: pass
+    if not args.no_single and not single_instance(INSTANCE_KEY):
+        focus_existing_window()
         return 0
     return run(no_window=args.no_window, port=args.port)
 

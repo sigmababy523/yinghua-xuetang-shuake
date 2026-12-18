@@ -189,4 +189,32 @@ select.mini:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 .hero-title{font-size:27px}
 .course-row,.c-barwrap,.c-detail,.meta{padding-left:var(--s5);padding-right:var(--s5)}
 .ch{grid-template-columns:120px minmax(0,1fr)}
-}
+}/* 学习通扫码登录弹层 */
+#qrModal{z-index:90;background:rgba(6,8,11,.72)}
+.qr-box{width:min(400px,calc(100vw - 48px))}
+.qr-body{display:flex;flex-direction:column;align-items:center;gap:var(--s3);padding:var(--s5) var(--s5) var(--s4);text-align:center}
+.qr-img-wrap{width:236px;height:236px;display:grid;place-items:center;background:#fff;border-radius:12px;padding:7px;box-shadow:0 6px 24px rgba(0,0,0,.35)}
+.qr-img-wrap img{width:222px;height:222px;display:block;border-radius:6px;background:#fff}
+.qr-status{margin:0;min-height:22px;font-size:13px;color:var(--muted)}
+.qr-status[data-kind="ok"]{color:var(--accent)}
+.qr-status[data-kind="bad"]{color:var(--red)}
+.qr-actions{display:flex;align-items:center;gap:var(--s2)}
+.qr-state{margin:0;min-height:18px}
+.qr-state[data-kind="ok"]{color:var(--accent)}
+.qr-state[data-kind="bad"]{color:var(--amber)}
+.acc-on{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);cursor:pointer;white-space:nowrap}
+.acc-on input{width:14px;height:14px;margin:0;accent-color:var(--accent);cursor:pointer}
+.chip[data-on="0"]:not([aria-pressed="true"]){opacity:.6}
+/* 账号表单 / 管理列表 / 顶部账号胶囊 */
+#accountFormBox{display:flex;flex-direction:column;gap:var(--s3)}
+.manage-list{display:flex;flex-direction:column;gap:8px}
+.manage-row{display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--r);background:rgba(148,163,184,.03)}
+.mg-badge{flex:none;font-size:11px;line-height:1;padding:5px 6px;border-radius:5px;border:1px solid var(--line-2);color:var(--muted);background:var(--panel-2)}
+.mg-main{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:2px}
+.mg-main b,.mg-main small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mg-main b{font-size:14px;font-weight:600}
+.mg-main small{font-size:12px;color:var(--faint)}
+.mg-del.armed{color:var(--red);border-color:var(--red)}
+.chip .chip-tag{font-style:normal;font-size:10px;line-height:1;padding:3px 4px;border-radius:4px;background:var(--panel-2);color:var(--faint);border:1px solid var(--line);flex:none}
+.chip[aria-pressed="true"] .chip-tag{color:var(--accent);border-color:#2C5A46}
+.chip>span{max-width:170px;overflow:hidden;text-overflow:ellipsis}

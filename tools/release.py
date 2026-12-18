@@ -1,6 +1,6 @@
 """打一个可以发给别人的发布包。
 
-只做一件事：把 dist/英华学堂刷课工具.exe 复制到 release/英华学堂刷课工具.exe。
+只做一件事：把 dist/学习通和英华刷课工具.exe 复制到 release/学习通和英华刷课工具.exe。
 release/ 里永远只有 exe 一个文件，不含 config.json、日志、WebView 缓存。
 
 dist/ 是自己日常跑的目录（带 config.json、logs、.profile），本脚本只读不写，
@@ -18,9 +18,9 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SRC = ROOT / "dist" / "英华学堂刷课工具.exe"
+SRC = ROOT / "dist" / "学习通和英华刷课工具.exe"
 OUT_DIR = ROOT / "release"
-OUT = OUT_DIR / "英华学堂刷课工具.exe"
+OUT = OUT_DIR / "学习通和英华刷课工具.exe"
 
 
 def main() -> int:
@@ -31,7 +31,7 @@ def main() -> int:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     # release 目录里只允许存在 exe
     for p in OUT_DIR.iterdir():
-        if p.name != "英华学堂刷课工具.exe":
+        if p.name != "学习通和英华刷课工具.exe":
             if p.is_dir():
                 shutil.rmtree(p, ignore_errors=True)
             else:

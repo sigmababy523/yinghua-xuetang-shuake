@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""打包脚本：生成图标 → PyInstaller onefile → dist/英华学堂刷课工具.exe
+"""打包脚本：生成图标 → PyInstaller onefile → dist/学习通和英华刷课工具.exe
 
 用法：
   .venv\\Scripts\\python.exe tools/build.py
@@ -29,11 +29,11 @@ def make_icon() -> str:
     return ICON
 
 
-def build(onedir: bool = False, clean: bool = True) -> None:
+def build(onedir: bool = False, clean: bool = True, name: str = '学习通和英华刷课工具') -> None:
     icon = make_icon()
     args = [
         os.path.join(ROOT, "run.py"),
-        "--name", "英华学堂刷课工具",
+        "--name", name,
         "--noconfirm",
         "--windowed",
         "--icon", icon,
@@ -64,7 +64,7 @@ def build(onedir: bool = False, clean: bool = True) -> None:
 
     print("pyinstaller", " ".join(args))
     PyInstaller.__main__.run(args)
-    target = "dist/英华学堂刷课工具" if onedir else "dist/英华学堂刷课工具.exe"
+    target = f"dist/{name}" if onedir else f"dist/{name}.exe"
     path = os.path.join(ROOT, target)
     if os.path.exists(path):
         size = os.path.getsize(path) / 1024 / 1024 if os.path.isfile(path) else 0
@@ -75,8 +75,9 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--onedir", action="store_true")
     ap.add_argument("--no-clean", action="store_true")
+    ap.add_argument("--name", default="学习通和英华刷课工具", help="输出 exe 名称（默认 学习通和英华刷课工具）")
     a = ap.parse_args()
-    build(onedir=a.onedir, clean=not a.no_clean)
+    build(onedir=a.onedir, clean=not a.no_clean, name=a.name)
     return 0
 
 

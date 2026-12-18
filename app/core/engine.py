@@ -6,9 +6,11 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from .events import EventBus
+from .loader import build_nodes, course_from_raw
 from .models import (DONE, DONE_STATE, FAILED, IDLE, LOCKED, OPENING, RUNNING,
                      Account, Course, Node, Stats, now)
-from .platform import LOCK_CODE, AuthFailed, Locked, Platform, PlatformError, Transport, progress_of
+from .providers import (REGISTRY, AuthFailed, Locked, NodeRef, Progress, Provider,
+                        ProviderError, Transport, make_provider)
 from .store import Config
 
 LOCK_BACKOFF_MAX, MAX_FAILS = 60.0, 5
@@ -24,7 +26,7 @@ class Engine:
         self._lock, self._stop, self._pause = threading.RLock(), threading.Event(), threading.Event()
         self._threads: list[threading.Thread] = []
         self._pool: ThreadPoolExecutor | None = None
-        self._plats: dict[str, Platform] = {}
+        self._provs: dict[str, Provider] = {}
         self.accounts: list[Account] = []
         self.items: list[tuple[Account, Course, Node]] = []
         self.stats = Stats()
@@ -64,9 +66,11 @@ class Engine:
             picked = picked or list(self.cfg.accounts)
             self._stop.clear(); self._pause.clear()
             self.dry, self.mode, self.error = dry, "running", ""
-            self._plats.clear()
+            self._provs.clear()
             self.accounts = [Account(username=a.get("username", ""), base_url=a.get("base_url", ""),
+                                     platform=str(a.get("platform") or "yinghua"),
                                      school_id=int(a.get("school_id") or 0), password=a.get("password", ""),
+                                     session=str(a.get("session") or ""), uid=str(a.get("uid") or ""),
                                      name=str(a.get("name") or "")) for a in picked]
             self.items, self.stats = [], Stats(started_at=now())
             self._pool = None if dry else ThreadPoolExecutor(max_workers=99, thread_name_prefix="mooc-step")
@@ -117,10 +121,15 @@ class Engine:
             for a in self.accounts:
                 if a.status in ("running", "logging", "paused"): a.status = final_status
 
-    def _plat(self, acct: Account) -> Platform:
-        p = self._plats.get(acct.username)
-        if p is None: p = self._plats[acct.username] = Platform(acct.base_url, stop_event=self._stop)
-        return p
+    def _provider(self, acct: Account) -> Provider:
+        key = f"{acct.platform}:{acct.username}"
+        prov = self._provs.get(key)
+        if prov is None:
+            prov = self._provs[key] = make_provider(
+                {"username": acct.username, "password": acct.password, "base_url": acct.base_url,
+                 "platform": acct.platform, "school_id": acct.school_id,
+                 "session": acct.session, "uid": acct.uid}, stop_event=self._stop)
+        return prov
 
     def _discover(self, acct: Account) -> None:
         backoff = 5.0
@@ -128,11 +137,11 @@ class Engine:
             acct.status, acct.error = "logging", ""
             self.bus.info("登录中…", scope=acct.username)
             try:
-                plat = self._plat(acct)
-                if not plat.token: plat.login(acct.username, acct.password, acct.school_id)
+                prov = self._provider(acct)
+                if not getattr(prov, "logged_in", False): prov.login()
                 acct.login_at, acct.status = now(), "running"
                 self.bus.success("登录成功", scope=acct.username)
-                return self._load_courses(acct, plat)
+                return self._load_courses(acct, prov)
             except AuthFailed as e:
                 acct.status, acct.error = "error", f"登录被拒: {e}"
                 return self.bus.error(f"登录失败：{e}", scope=acct.username)
@@ -144,52 +153,70 @@ class Engine:
                 if self._stop.wait(backoff): return
                 backoff = min(backoff * 2, 120.0)
 
-    def _load_courses(self, acct: Account, plat: Platform) -> None:
-        raw_courses = plat.courses()
+    def _load_courses(self, acct: Account, prov: Provider) -> None:
+        raw_courses = prov.courses()
         self.bus.info(f"在学课程 {len(raw_courses)} 门", scope=acct.username)
-        loaded: list[Course] = []
+        entries: list[tuple[Course, bool]] = []
         for raw in raw_courses:
-            cid = int(raw.get("id") or 0)
-            if not cid: continue
-            course = Course(id=cid, name=str(raw.get("name") or cid), progress=float(raw.get("progress") or 0),
-                            state=str(raw.get("state") or ""), progress_text=str(raw.get("progress1") or ""))
-            finished = course.progress >= 0.999 or course.state == DONE_STATE
+            course, finished = course_from_raw(raw)
+            if course is not None:
+                entries.append((course, finished))
+        # 先把课程名单挂到快照里（loaded=False），界面立刻能看到全部课程名
+        with self._lock:
+            acct.courses.extend(c for c, _ in entries)
+
+        def worker(course: Course, finished: bool) -> None:
             try:
-                videos = plat.videos(cid)
-            except (Transport, PlatformError) as e:
-                course.error = str(e)
-                self.bus.warn(f"《{course.name}》章节拉取失败：{e}", scope=acct.username)
-                with self._lock: acct.courses.append(course)
-                continue
-            for v in videos:
-                try: dur = int(float(v.get("videoDuration") or v.get("duration") or 0))
-                except (TypeError, ValueError): dur = 0
-                node = Node(id=int(v.get("id") or 0), name=str(v.get("name") or ""),
-                            chapter=str(v.get("_chapter") or ""), dur=dur)
-                if finished: node.state, node.p = DONE, 1.0
-                course.nodes.append(node)
-            course.loaded = True
-            loaded.append(course)
-            with self._lock:
-                acct.courses.append(course)
-                self.items.extend((acct, course, n) for n in course.nodes)
-            tag = f"已完成，{len(course.nodes)} 节跳过" if finished else f"{len(course.nodes)} 节，进度 {course.progress*100:.0f}%"
-            self.bus.info(f"《{course.name}》{tag}", scope=acct.username)
+                nodes = build_nodes(prov, course, finished)
+                protected = [n for n in nodes if n.state != DONE and n.raw.get("protected")]
+                if protected:
+                    for n in protected:
+                        n.state, n.msg, n.finished_at = (
+                            FAILED, "防快进视频，当前协议无法加速，需真实播放/官方客户端", now())
+                with self._lock:
+                    course.nodes = nodes
+                    course.loaded = True
+                    self.items.extend((acct, course, n) for n in nodes)
+                tag = (f"已完成，{len(nodes)} 节跳过" if finished
+                       else f"{len(nodes)} 节，进度 {course.progress*100:.0f}%")
+                if protected:
+                    tag += f"；防快进 {len(protected)} 节已跳过"
+                self.bus.info(f"《{course.name}》{tag}", scope=acct.username)
+            except (Transport, ProviderError) as e:
+                with self._lock:
+                    course.error, course.loaded = str(e), True
+                self.bus.warn(f"《{course.name}》任务点拉取失败：{e}", scope=acct.username)
+            except Exception as e:  # noqa: BLE001
+                with self._lock:
+                    course.error, course.loaded = f"{type(e).__name__}: {e}", True
+                self.bus.warn(f"《{course.name}》任务点拉取失败：{course.error}", scope=acct.username)
+
+        if entries:
+            with ThreadPoolExecutor(max_workers=min(6, len(entries)),
+                                    thread_name_prefix="discover") as ex:
+                futs = [ex.submit(worker, c, f) for c, f in entries]
+                for fut in futs:
+                    fut.result()
         with self._lock:
             self.stats.credit_baseline = sum(n.estimate() for _, _, n in self.items)
             self.stats.nodes_total = sum(len(c.nodes) for c in acct.courses)
-            pending = sum(n.state != DONE for c in acct.courses for n in c.nodes)
+            pending = sum(n.state not in (DONE, FAILED) for c in acct.courses for n in c.nodes)
+            skipped = sum(n.state == FAILED for c in acct.courses for n in c.nodes)
         if self.dry:
-            self._report_plan(acct, loaded)
+            self._report_plan(acct, [c for c, _ in entries])
             with self._lock:
                 if all(a.status in ("idle", "error", "done") for a in self.accounts):
                     self.stats.stopped_at = now(); self._stop.set(); self.mode = "idle"
                     self.stats.credit_baseline = sum(n.estimate() for _, _, n in self.items)
             return
         if pending == 0:
-            acct.status = "done"; self.bus.success("全部课程已完成", scope=acct.username)
+            acct.status = "done"
+            self.bus.success("全部课程已完成" if skipped == 0
+                             else f"可推进节点已完成，另有 {skipped} 节防快进视频需真实播放",
+                             scope=acct.username)
         else:
-            self.bus.info(f"待处理节点 {pending} 个，开始贪心并行", scope=acct.username)
+            extra = f"，跳过防快进 {skipped} 节" if skipped else ""
+            self.bus.info(f"待处理节点 {pending} 个{extra}，开始推进", scope=acct.username)
 
     def _report_plan(self, acct: Account, courses: list[Course]) -> None:
         for c in courses:
@@ -197,6 +224,13 @@ class Engine:
             self.bus.info(f"《{c.name}》待学 {left} 节 / 共 {len(c.nodes)} 节，"
                           f"1:1 口径还需 {c.remain_seconds(self._target)/60:.1f} 分钟", scope=acct.username)
         acct.status = "idle"
+
+    def _acct_cap(self, acct: Account) -> int:
+        """burst 类平台单账号并发封顶（provider 建议值），realtime 用全局并发。"""
+        cls = REGISTRY.get(acct.platform)
+        if cls is not None and cls.pace_mode == "burst":
+            return max(1, min(self._conc, cls.concurrency_default))
+        return self._conc
 
     def _scheduler(self) -> None:
         self.bus.info("调度器就绪", scope="引擎")
@@ -207,10 +241,17 @@ class Engine:
                 if pool is None: break
                 with self._lock: items = list(self.items)
                 inflight, dispatched = sum(n.in_flight for _, _, n in items), 0
+                per_acct: dict[str, int] = {}
+                for acct, _, node in items:
+                    if node.in_flight:
+                        per_acct[acct.username] = per_acct.get(acct.username, 0) + 1
                 for acct, course, node in items:
                     if self._stop.is_set() or inflight >= self._conc: break
                     if node.state in (DONE, FAILED) or node.in_flight or ts < node.next_at: continue
+                    cap = self._acct_cap(acct)
+                    if per_acct.get(acct.username, 0) >= cap: continue
                     node.in_flight = True; inflight += 1
+                    per_acct[acct.username] = per_acct.get(acct.username, 0) + 1
                     pool.submit(self._step, acct, course, node); dispatched += 1
                 if dispatched == 0: self._check_finished()
                 self._stop.wait(self._poll)
@@ -232,53 +273,119 @@ class Engine:
         node.next_at = ts + lock_delay(node.locks)
 
     def _step(self, acct: Account, course: Course, node: Node) -> None:
-        plat, ts = self._plat(acct), now()
+        prov, ts = self._provider(acct), now()
+        burst = prov.pace_mode == "burst"
+        gap = (max(prov.report_default, 0.2) if burst else 0.0) or self._report
         where = {"scope": acct.username, "course": course.name, "node": node.name}
+        ref = NodeRef(id=node.id, name=node.name, chapter=node.chapter, dur=node.dur, raw=node.raw)
         try:
+            batch_delay = float(getattr(prov, "batch_delay", 0.0) or 0.0)
+            if batch_delay:
+                if node.raw.get("protected"):
+                    node.state, node.msg, node.finished_at = (
+                        FAILED, "防快进视频，当前协议无法加速，需真实播放/官方客户端", now())
+                    self.bus.warn(f"《{course.name}》{node.name} 是防快进视频，已跳过", **where)
+                    return
+                if node.state in (IDLE, LOCKED) or not node.opened_at:
+                    try:
+                        prog = prov.inspect(ref)
+                    except Locked:
+                        first = node.locks == 0; self._mark_locked(node, ts)
+                        if first: self.bus.info(f"《{course.name}》{node.name} 未解锁，转入退避", **where)
+                        return
+                    node.raw.update(ref.raw)
+                    node.p = prog.p
+                    if prog.dur: node.dur = prog.dur
+                    if prog.done: return self._mark_done(acct, course, node, max(prog.p, node.p))
+                    if not node.dur:
+                        return self._fail(acct, course, node, "平台未返回视频时长")
+                    base = int(node.dur * prog.p)
+                    sid = prov.open(ref, base)
+                    node.state, node.sid, node.origin = OPENING, sid or node.sid, base
+                    node.credited = max(node.credited, base)
+                    node.opened_at, node.next_at = ts, ts + batch_delay
+                    node.finish_checks, node.msg = 0, ""
+                    self.bus.emit("debug", f"开表 dur={node.dur}s 起点={base}s · {batch_delay:.0f}s 后一次收线", **where)
+                    return
+                node.state = RUNNING
+                res = prov.report(ref, node.sid, node.dur)
+                node.raw.update(ref.raw)
+                if res.code != 0:
+                    return self._fail(acct, course, node, res.msg or "上报被拒")
+                node.sid, node.credited, node.msg = res.sid or node.sid, max(node.credited, node.dur), res.msg
+                if res.done:
+                    return self._mark_done(acct, course, node, 1.0)
+                node.finish_checks += 1
+                if node.finish_checks >= 3:
+                    return self._fail(acct, course, node, f"满时长上报未返回 isPassed：{res.msg or '平台未判定完成'}")
+                node.next_at = ts + batch_delay
+                self.bus.warn(f"未收线，{batch_delay:.0f} 秒后再报一次", **where)
+                return
+
             if node.state in (IDLE, LOCKED) or not node.opened_at:
                 try:
-                    p, st, dur = progress_of(plat.node_info(node.id))
+                    prog = prov.inspect(ref)
                 except Locked:
                     first = node.locks == 0; self._mark_locked(node, ts)
                     if first: self.bus.info(f"《{course.name}》{node.name} 未解锁，转入退避", **where)
                     return
-                node.p = p
-                if dur: node.dur = dur
-                if st == DONE_STATE or p >= self._target: return self._mark_done(acct, course, node, p)
-                base = max(int(node.dur * p), 1)
-                code, msg, sid = plat.submit(node.id, 0, base)
-                if code == LOCK_CODE: return self._mark_locked(node, ts)
-                if code != 0: return self._fail(acct, course, node, msg)
+                node.raw.update(ref.raw)
+                node.p = prog.p
+                if prog.dur: node.dur = prog.dur
+                reached = prog.done or (not burst and prog.p >= self._target)
+                if reached:
+                    return self._mark_done(acct, course, node, max(prog.p, node.p))
+                base = int(node.dur * prog.p) if node.dur else 0
+                sid = prov.open(ref, base)
                 node.state, node.sid, node.origin = OPENING, sid or node.sid, base
                 node.credited = max(node.credited, base)
-                node.opened_at, node.next_at = ts, ts + self._report
+                node.opened_at, node.next_at = ts, ts + gap
                 node.finish_checks, node.msg = 0, ""
                 self.bus.emit("debug", f"开表 dur={node.dur}s 起点={base}s", **where)
                 return
-            elapsed = ts - node.opened_at
-            want = int(min(node.origin + elapsed, node.dur) if node.dur else node.origin + elapsed)
-            target_sec = int(node.dur * self._target) if node.dur else 0
+
+            if burst:
+                ceiling = (node.dur + 3) if node.dur else 0
+                step = max(int((node.dur or 180) / 6), 15)
+                want = node.credited + step
+                if ceiling: want = min(want, ceiling)
+            else:
+                elapsed = ts - node.opened_at
+                want = int(min(node.origin + elapsed, node.dur) if node.dur else node.origin + elapsed)
+
+            verify_sec = node.dur if burst else (int(node.dur * self._target) if node.dur else 0)
             if want > node.credited:
-                code, msg, sid = plat.submit(node.id, node.sid, want)
-                if code == LOCK_CODE: return self._mark_locked(node, ts)
-                if code != 0: return self._fail(acct, course, node, msg)
-                node.sid, node.credited, node.msg = sid or node.sid, want, msg
+                res = prov.report(ref, node.sid, want)
+                node.raw.update(ref.raw)
+                if res.code != 0:
+                    return self._fail(acct, course, node, res.msg or "上报被拒")
+                node.sid, node.credited, node.msg = res.sid or node.sid, want, res.msg
+                if res.done: return self._mark_done(acct, course, node, 1.0)
             node.state = RUNNING
-            near_target = bool(target_sec) and want >= target_sec - 1
-            past_end = bool(node.dur) and elapsed > node.dur * 1.5
+            near_target = bool(verify_sec) and want >= verify_sec - 1
+            past_end = (not burst) and bool(node.dur) and (ts - node.opened_at) > node.dur * 1.5 + 300
             if not node.dur or near_target or past_end:
-                p, st, _ = progress_of(plat.node_info(node.id))
-                node.p = p
-                if st == DONE_STATE or p >= self._target: return self._mark_done(acct, course, node, p)
-                if past_end: return self._fail(acct, course, node, "服务端未确认完成，可能被限速")
+                try:
+                    prog = prov.inspect(ref)
+                except Locked:
+                    return self._mark_locked(node, ts)
+                node.raw.update(ref.raw)
+                node.p = prog.p
+                reached = prog.done or (not burst and prog.p >= self._target)
+                if reached:
+                    return self._mark_done(acct, course, node, prog.p)
+                if past_end and not near_target:
+                    return self._fail(acct, course, node, "服务端未确认完成，可能被限速")
                 if near_target:
                     node.finish_checks += 1
+                    if burst and node.finish_checks >= 8:
+                        return self._fail(acct, course, node, "上报到满时长仍未收到 isPassed")
                     node.next_at = ts + min(2.0 * (2 ** min(node.finish_checks - 1, 3)), 15.0)
                     return
-            node.next_at = ts + self._report
+            node.next_at = ts + gap
         except Locked:
             self._mark_locked(node, ts)
-        except (Transport, PlatformError) as e:
+        except (Transport, ProviderError) as e:
             self._fail(acct, course, node, str(e))
         except Exception as e:  # noqa: BLE001
             self._fail(acct, course, node, f"{type(e).__name__}: {e}")
@@ -293,7 +400,11 @@ class Engine:
             for _, c2, n2 in self.items:
                 if c2.id == course.id and n2.state == LOCKED:
                     n2.locks = 0; n2.next_at = min(n2.next_at, wake)
-        left = sum(n.state != DONE for n in course.nodes)
+        left = sum(n.state not in (DONE, FAILED) for n in course.nodes)
+        with self._lock:
+            if acct.status == "running" and not any(
+                    n.state not in (DONE, FAILED) for a2, _, n in self.items if a2 is acct):
+                acct.status = "done"
         self.bus.success(f"收线 {p*100:.0f}%" + (f" · 剩 {left} 节" if left else "，本课全部完成"),
                          scope=acct.username, course=course.name, node=node.name)
 

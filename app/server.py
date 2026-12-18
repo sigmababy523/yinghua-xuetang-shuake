@@ -8,7 +8,10 @@ from urllib.parse import parse_qs, urlparse
 
 from .core.engine import Engine
 from .core.events import EventBus
-from .core.platform import AuthFailed, Platform, Transport
+from .core.providers import (AuthFailed, Transport, make_provider,
+                             platform_choices)
+from .core.preview import PREVIEWS
+from .core.qrlogin import QR_SESSIONS
 from .core.store import (APP_NAME, APP_VERSION, BASE_DIR, LOG_DIR, LOG_PATH, REPORT_DIR, UI_DIR,
                          Config, ensure_dirs)
 
@@ -56,8 +59,73 @@ def api_control(body: dict[str, Any]) -> dict[str, Any]:
 
 def api_toggle(body: dict[str, Any]) -> dict[str, Any]:
     username = str(body.get("username") or "")
+    platform = str(body.get("platform") or "").strip().lower()
     if not username: return {"ok": False, "error": "缺少账号"}
-    return {"ok": True, "accounts": state().cfg.set_enabled(username, bool(body.get("enabled", True)))}
+    return {"ok": True, "accounts": state().cfg.set_enabled(username, bool(body.get("enabled", True)), platform)}
+
+
+def api_accounts_add(body: dict[str, Any]) -> dict[str, Any]:
+    raw = body.get("account")
+    if not isinstance(raw, dict):
+        return {"ok": False, "error": "缺少账号信息"}
+    st = state()
+    try:
+        acc = st.cfg.add_account(raw)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    st.bus.info(f"已添加账号 {acc.get('name') or acc.get('username')}", scope=acc.get("username", ""))
+    PREVIEWS.invalidate(acc)
+    return {"ok": True, "account": acc, "accounts": st.cfg.public_accounts()}
+
+
+def api_accounts_update(body: dict[str, Any]) -> dict[str, Any]:
+    raw = body.get("account")
+    original = body.get("original")
+    if not isinstance(raw, dict) or not isinstance(original, dict):
+        return {"ok": False, "error": "缺少账号信息"}
+    st = state()
+    try:
+        acc = st.cfg.update_account(original, raw)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    PREVIEWS.invalidate(original)
+    PREVIEWS.invalidate(acc)
+    st.bus.info(f"已更新账号 {acc.get('name') or acc.get('username')}", scope=acc.get("username", ""))
+    return {"ok": True, "account": acc, "accounts": st.cfg.public_accounts()}
+
+
+def api_accounts_delete(body: dict[str, Any]) -> dict[str, Any]:
+    username = str(body.get("username") or "").strip()
+    platform = str(body.get("platform") or "").strip().lower()
+    if not username or not platform:
+        return {"ok": False, "error": "缺少账号标识"}
+    st = state()
+    accounts = st.cfg.delete_account(platform, username)
+    PREVIEWS.invalidate({"platform": platform, "username": username})
+    st.bus.warn(f"已删除账号 {username}", scope=username)
+    return {"ok": True, "accounts": accounts}
+
+
+def _resolve_qr_accounts(accounts: list[Any]) -> list[Any]:
+    """UI 传来的 qr_token 换成扫码得到的 Cookie 会话，再交给 store 加密落盘。"""
+    out: list[Any] = []
+    for raw in accounts:
+        if not isinstance(raw, dict):
+            continue
+        a = dict(raw)
+        token = str(a.pop("qr_token", "") or "")
+        if token:
+            info = QR_SESSIONS.consume(token)
+            if info:
+                a["session"] = info.get("session", "")
+                a["uid"] = info.get("uid", "")
+                a["platform"] = "chaoxing"
+                if not a.get("username"):
+                    a["username"] = info.get("username", "")
+                if not str(a.get("name") or "").strip():
+                    a["name"] = info.get("display_name", "")
+        out.append(a)
+    return out
 
 
 def api_config(body: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -67,24 +135,44 @@ def api_config(body: dict[str, Any] | None = None) -> dict[str, Any]:
         if isinstance(g, dict):
             for k in ("target", "poll", "report", "concurrency", "autostart"):
                 if k in g: st.cfg.global_cfg[k] = g[k]
-        if isinstance(body.get("accounts"), list): st.cfg.set_accounts(body["accounts"])
+        if isinstance(body.get("accounts"), list):
+            st.cfg.set_accounts(_resolve_qr_accounts(body["accounts"]))
         else: st.cfg.save()
         st.engine.set_options(st.cfg.global_cfg)
     return {"app": {"name": APP_NAME, "version": APP_VERSION}, "global": st.cfg.global_cfg,
             "accounts": st.cfg.public_accounts(),
+            "platforms": platform_choices(),
             "paths": {"base": BASE_DIR, "logs": LOG_DIR, "reports": REPORT_DIR}}
 
 
 def api_test_login(body: dict[str, Any]) -> dict[str, Any]:
     st = state()
     raw = body.get("account")
-    if isinstance(raw, dict) and raw.get("username"):
+    if isinstance(raw, dict) and (raw.get("username") or raw.get("qr_token")):
+        platform = str(raw.get("platform") or "yinghua").strip().lower()
+        token_info = QR_SESSIONS.peek(str(raw.get("qr_token") or "")) if raw.get("qr_token") else None
         target = {"base_url": str(raw.get("base_url") or "").rstrip("/"),
-                  "username": str(raw.get("username") or ""), "school_id": int(raw.get("school_id") or 0),
+                  "platform": platform,
+                  "username": str(raw.get("username") or (token_info or {}).get("username") or ""),
+                  "school_id": int(raw.get("school_id") or 0),
+                  "uid": str(raw.get("uid") or ""),
                   "password": str(raw.get("password") or "")}
-        if not target["password"]:
-            target["password"] = next((a.get("password", "") for a in st.cfg.accounts
-                                       if a["username"] == target["username"]), "")
+        if token_info:
+            target["platform"] = "chaoxing"
+            target["session"] = token_info.get("session", "")
+            target["uid"] = token_info.get("uid", "")
+        for saved in st.cfg.accounts:
+            if saved["username"] != target["username"]:
+                continue
+            if (saved.get("platform") or "yinghua") != target["platform"]:
+                continue
+            if not target["password"]:
+                target["password"] = saved.get("password", "")
+            if not target.get("session"):
+                target["session"] = saved.get("session", "")
+            if not target.get("uid"):
+                target["uid"] = saved.get("uid", "")
+            break
     else:
         try: idx = int(body.get("index", -1))
         except (TypeError, ValueError): idx = -1
@@ -92,9 +180,9 @@ def api_test_login(body: dict[str, Any]) -> dict[str, Any]:
         target = dict(st.cfg.accounts[idx])
     t0 = time.time()
     try:
-        plat = Platform(target["base_url"], timeout=20)
-        plat.login(target["username"], target["password"], target["school_id"])
-        courses = plat.courses()
+        prov = make_provider({**target, "platform": target.get("platform") or "yinghua"}, timeout=20)
+        prov.login()
+        courses = prov.courses()
         return {"ok": True, "ms": int((time.time() - t0) * 1000), "courses": len(courses),
                 "names": [str(c.get("name") or "") for c in courses][:6]}
     except AuthFailed as e: return {"ok": False, "error": f"登录被拒：{e}"}
@@ -122,6 +210,58 @@ def api_export() -> dict[str, Any]:
                             f'{n["dur"]},{n["state"]},{n["sp"]:.4f},{n["credited"]}\n')
     st.bus.success(f"报告已导出 {os.path.basename(path)}")
     return {"ok": True, "path": path, "csv": csv_path}
+
+
+def api_qr_start(_body: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return QR_SESSIONS.start()
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+
+def api_qr_poll(body: dict[str, Any]) -> dict[str, Any]:
+    sid = str(body.get("sid") or "")
+    if not sid:
+        return {"ok": False, "state": "error", "message": "缺少扫码会话"}
+    res = QR_SESSIONS.poll(sid)
+    if res.get("ok") and res.get("state") == "success":
+        token = str(res.pop("qr_token", "") or "")
+        info = QR_SESSIONS.consume(token) if token else None
+        cfg = state().cfg
+        account = None
+        if info:
+            try:
+                account = cfg.upsert_qr_account(info)
+            except Exception as e:  # noqa: BLE001
+                return {"ok": False, "state": "error", "message": f"保存扫码账号失败：{e}"}
+            state().bus.success(f"扫码登录成功，已自动保存账号 {account.get('name') or account.get('username')}",
+                                scope=account.get("username", ""))
+            PREVIEWS.invalidate(account)
+        else:
+            username = str(res.get("username") or "")
+            account = next((a for a in cfg.public_accounts()
+                            if a.get("platform") == "chaoxing" and a.get("username") == username), None)
+        if account is None:
+            return {"ok": False, "state": "error", "message": "扫码成功但账号保存失败，请重试"}
+        res["account"] = account
+        res["auto_saved"] = True
+    return res
+
+
+def api_account_preview(body: dict[str, Any]) -> dict[str, Any]:
+    st = state()
+    username = str(body.get("username") or "").strip()
+    platform = str(body.get("platform") or "").strip().lower()
+    acct = next((a for a in st.cfg.accounts
+                 if a.get("username") == username
+                 and (not platform or (a.get("platform") or "yinghua") == platform)), None)
+    if acct is None:
+        return {"ok": False, "error": "账号不存在"}
+    try:
+        job = PREVIEWS.get_or_start(acct, refresh=bool(body.get("refresh")))
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+    return {"ok": True, "account": job.snapshot(), "done": job.done, "error": job.error}
 
 
 def api_window(body: dict[str, Any]) -> dict[str, Any]:
@@ -197,6 +337,10 @@ class Handler(BaseHTTPRequestHandler):
         handlers = {
             "/api/control": api_control, "/api/config": api_config, "/api/test-login": api_test_login,
             "/api/window": api_window, "/api/accounts/toggle": api_toggle,
+            "/api/accounts/add": api_accounts_add, "/api/accounts/update": api_accounts_update,
+            "/api/accounts/delete": api_accounts_delete,
+            "/api/qr/start": api_qr_start, "/api/qr/poll": api_qr_poll,
+            "/api/account/preview": api_account_preview,
             "/api/export": lambda _b: api_export(),
             "/api/node/retry": lambda b: state().engine.retry_node(int(b.get("id") or 0)),
             "/api/course/skip": lambda b: state().engine.skip_course(int(b.get("id") or 0)),

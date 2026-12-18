@@ -73,7 +73,7 @@ def main() -> int:
 
     # 2. 基础端点
     ping = call("/api/ping")
-    check("ping", ping.get("ok") and ping.get("name") == "英华学堂刷课工具", str(ping))
+    check("ping", ping.get("ok") and ping.get("name") == "学习通和英华刷课工具", str(ping))
     cfg = call("/api/config")
     check("config 返回账号", len(cfg.get("accounts", [])) >= 1)
     check("config 账号带密码给界面用", all("password" in a for a in cfg.get("accounts", [])))

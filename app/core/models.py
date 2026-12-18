@@ -18,6 +18,7 @@ class Node:
     id: int
     name: str
     chapter: str = ""
+    raw: dict[str, Any] = field(default_factory=dict)
     state: str = IDLE
     p: float = 0.0
     dur: int = 0
@@ -112,8 +113,11 @@ class Course:
 class Account:
     username: str
     base_url: str
+    platform: str = "yinghua"
     school_id: int = 0
     password: str = ""
+    session: str = ""
+    uid: str = ""
     name: str = ""
     status: str = "idle"
     error: str = ""
@@ -123,8 +127,9 @@ class Account:
     def to_dict(self, target: float = TARGET_DEFAULT, ts: float | None = None) -> dict[str, Any]:
         ts = ts or now()
         return {"name": self.name or self.username, "username": self.username, "base_url": self.base_url,
-                "school_id": self.school_id, "status": self.status, "error": self.error,
-                "courses": [c.to_dict(target, ts) for c in self.courses]}
+                "platform": self.platform, "school_id": self.school_id, "status": self.status,
+                "has_session": bool(self.session),
+                "error": self.error, "courses": [c.to_dict(target, ts) for c in self.courses]}
 
 
 @dataclass

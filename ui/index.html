@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>英华学堂刷课工具</title>
+<title>学习通和英华刷课工具</title>
 <link rel="stylesheet" href="/assets/styles.css">
 </head>
 <body>
@@ -13,7 +13,7 @@
     <div class="drag pywebview-drag-region" title="拖动这里移动窗口"></div>
     <div class="brand">
       <svg class="mark" viewBox="0 0 20 20" aria-hidden="true"><rect x=".5" y=".5" width="19" height="19" rx="5.5" fill="none" stroke="currentColor" stroke-opacity=".3"/><path d="M7.6 6.3 13.8 10l-6.2 3.7z" fill="currentColor"/></svg>
-      <span>英华学堂刷课工具</span>
+      <span>学习通和英华刷课工具</span>
     </div>
     <div class="spacer"></div>
     <button class="link" id="btnLogToggle" aria-expanded="true">日志</button>
@@ -31,6 +31,8 @@
     <span class="accstrip-t">账号</span>
     <div class="chips" id="chips"></div>
     <button class="btn add-chip" id="btnAddAcc">＋ 添加账号</button>
+    <button class="btn add-chip" id="btnQrTop" title="用手机学习通 App 扫码登录（仅学习通）">扫码登录</button>
+    <button class="btn add-chip" id="btnManageAcc" title="管理已有账号">管理账号</button>
   </div>
 
   <main class="stage">
@@ -90,7 +92,7 @@
       </section>
       <section class="block">
         <h3>关于</h3>
-        <p class="note" id="aboutText">英华学堂刷课工具</p>
+        <p class="note" id="aboutText">学习通和英华刷课工具</p>
         <p class="note">账号和密码只存在这台电脑的 <code>config.json</code> 里，用 Windows DPAPI 加密，只有当前 Windows 账户能解开。把 exe 发给别人，他们看到的是空账号列表，各自填各自的。</p>
         <p class="note license">仅供个人学习使用，禁止商用。</p>
       </section>
@@ -99,17 +101,42 @@
   </div>
 </div>
 
-<div class="sheet" id="accounts" aria-hidden="true" role="dialog" aria-label="账号">
+<div class="sheet" id="accountForm" aria-hidden="true" role="dialog" aria-label="账号">
   <div class="sheet-box" tabindex="-1">
-    <header class="sheet-h"><h2>账号</h2>
-      <button class="icon-btn" id="btnCloseAccounts" aria-label="关闭账号"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg></button>
+    <header class="sheet-h"><h2 id="accountFormTitle">添加账号</h2>
+      <button class="icon-btn" id="btnCloseForm" aria-label="关闭"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg></button>
     </header>
     <div class="sheet-b">
-      <p class="note">备注名随便起，只在本机显示；学号密码是登录教务平台用的。名字以后随时能改。密码只存这台电脑，换台机器要重新填。</p>
-      <div class="accounts" id="accountList"></div>
-      <button class="btn add-account" id="btnAddAccount">＋ 新增账号</button>
+      <p class="note" id="accountFormNote"></p>
+      <div id="accountFormBox"></div>
     </div>
-    <footer class="sheet-f"><span class="spacer"></span><button class="btn" id="btnAccCancel">取消</button><button class="btn primary" id="btnAccSave">保存</button></footer>
+    <footer class="sheet-f"><span class="spacer"></span><button class="btn" id="btnFormCancel">取消</button><button class="btn primary" id="btnFormSave">保存</button></footer>
+  </div>
+</div>
+
+<div class="sheet" id="manage" aria-hidden="true" role="dialog" aria-label="管理账号">
+  <div class="sheet-box" tabindex="-1">
+    <header class="sheet-h"><h2>管理账号</h2>
+      <button class="icon-btn" id="btnCloseManage" aria-label="关闭管理账号"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg></button>
+    </header>
+    <div class="sheet-b">
+      <p class="note">这里管理已有账号：切换是否参与刷课、编辑资料或删除。添加新账号和扫码登录在顶部账号条；点顶部胶囊可以切换主页面查看的账号。</p>
+      <div class="manage-list" id="manageList"></div>
+    </div>
+    <footer class="sheet-f"><span class="spacer"></span><button class="btn" id="btnManageClose">关闭</button></footer>
+  </div>
+</div>
+<div class="sheet qr-modal" id="qrModal" aria-hidden="true" role="dialog" aria-label="学习通扫码登录">
+  <div class="sheet-box qr-box" tabindex="-1">
+    <header class="sheet-h"><h2>学习通扫码登录</h2>
+      <button class="icon-btn" id="btnCloseQr" aria-label="关闭扫码"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg></button>
+    </header>
+    <div class="qr-body">
+      <div class="qr-img-wrap"><img id="qrImage" alt="学习通登录二维码" width="220" height="220"></div>
+      <p class="qr-status" id="qrStatus">正在生成二维码…</p>
+      <div class="qr-actions"><button class="btn sm" id="btnQrRefresh">刷新二维码</button></div>
+      <p class="note">打开手机学习通 App → 首页右上角「扫一扫」→ 扫描上面的二维码 → 在手机上点「确认登录」。二维码约 3 分钟有效。</p>
+    </div>
   </div>
 </div>
 <script src="/assets/app.js"></script>

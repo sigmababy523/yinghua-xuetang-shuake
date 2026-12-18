@@ -8,10 +8,20 @@
   },
   "accounts": [
     {
-      "name": "我的刷课号",
+      "name": "英华号示例",
+      "platform": "yinghua",
       "base_url": "https://platform.example.com",
       "school_id": 0,
       "username": "your-student-id",
+      "password_enc": "首次运行后由程序写入，不要手填",
+      "enabled": true
+    },
+    {
+      "name": "学习通号示例",
+      "platform": "chaoxing",
+      "base_url": "",
+      "school_id": 0,
+      "username": "手机号",
       "password_enc": "首次运行后由程序写入，不要手填",
       "enabled": true
     }

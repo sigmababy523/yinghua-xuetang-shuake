@@ -19,7 +19,7 @@ CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 LOG_DIR, REPORT_DIR = os.path.join(BASE_DIR, "logs"), os.path.join(BASE_DIR, "reports")
 LOG_PATH = os.path.join(LOG_DIR, "app.log")
 PROFILE_DIR = os.path.join(BASE_DIR, ".profile")
-APP_NAME, APP_VERSION = "英华学堂刷课工具", "2.0.0"
+APP_NAME, APP_VERSION = "学习通和英华刷课工具", "2.4.0"
 DEFAULT_GLOBAL: dict[str, Any] = {"target": 0.92, "poll": 1.0, "report": 20.0, "concurrency": 8, "autostart": False}
 
 
@@ -94,12 +94,22 @@ class Config:
                         pwd = base64.b64decode(a["password_b64"]).decode("utf-8", "replace")
                     except Exception:
                         pwd = ""
+                session = a.get("session") or decrypt_text(a.get("session_enc") or "")
+                if not session and a.get("session_b64"):
+                    try:
+                        session = base64.b64decode(a["session_b64"]).decode("utf-8", "replace")
+                    except Exception:
+                        session = ""
                 accounts.append({"pw_broken": bool(a.get("password_enc")) and not pwd,
+                                 "session_broken": bool(a.get("session_enc")) and not session,
                                  "name": str(a.get("name") or "").strip(),
+                                 "platform": str(a.get("platform") or "yinghua").strip().lower(),
                                  "base_url": (a.get("base_url") or "").rstrip("/"),
                                  "school_id": int(a.get("school_id") or 0),
                                  "username": str(a.get("username") or "").strip(),
-                                 "password": pwd, "enabled": bool(a.get("enabled", True))})
+                                 "uid": str(a.get("uid") or "").strip(),
+                                 "password": pwd, "session": session,
+                                 "enabled": bool(a.get("enabled", True))})
             self.accounts = accounts
 
     def save(self) -> None:
@@ -107,9 +117,12 @@ class Config:
             accounts = []
             for a in self.accounts:
                 pwd = a.get("password") or ""
-                item = {"name": a.get("name", ""), "base_url": a.get("base_url", ""),
+                item = {"name": a.get("name", ""), "platform": a.get("platform", "yinghua"),
+                        "base_url": a.get("base_url", ""),
                         "school_id": int(a.get("school_id") or 0), "username": a.get("username", ""),
                         "enabled": bool(a.get("enabled", True))}
+                if a.get("uid"):
+                    item["uid"] = str(a.get("uid"))
                 enc = encrypt_text(pwd)
                 if enc:
                     item["password_enc"] = enc
@@ -117,6 +130,15 @@ class Config:
                     item.update(password_enc="", password_b64=base64.b64encode(pwd.encode()).decode())
                 else:
                     item["password_enc"] = ""
+                session = a.get("session") or ""
+                if session:
+                    senc = encrypt_text(session)
+                    if senc:
+                        item["session_enc"] = senc
+                    else:
+                        item.update(session_enc="", session_b64=base64.b64encode(session.encode()).decode())
+                else:
+                    item["session_enc"] = ""
                 accounts.append(item)
             os.makedirs(BASE_DIR, exist_ok=True)
             if os.path.exists(CONFIG_PATH):
@@ -148,37 +170,177 @@ class Config:
         """密码回明文：界面要用它填输入框（圆点 + 眼睛切换）。"""
         with self._lock:
             return [{**{k: a.get(k, "") for k in ("name", "base_url", "username", "password")},
-                     "school_id": int(a.get("school_id") or 0), "has_password": bool(a.get("password")),
+                     "platform": a.get("platform", "yinghua"),
+                     "school_id": int(a.get("school_id") or 0), "uid": a.get("uid", ""),
+                     "has_password": bool(a.get("password")),
+                     "has_session": bool(a.get("session")),
+                     "session_broken": bool(a.get("session_broken")),
                      "broken": bool(a.get("pw_broken")), "enabled": bool(a.get("enabled", True))}
                     for a in self.accounts]
 
-    def set_enabled(self, username: str, enabled: bool) -> list[dict[str, Any]]:
+    def set_enabled(self, username: str, enabled: bool, platform: str = "") -> list[dict[str, Any]]:
         with self._lock:
             for a in self.accounts:
-                if a.get("username") == username:
-                    a["enabled"] = bool(enabled)
+                if a.get("username") != username:
+                    continue
+                if platform and (a.get("platform") or "yinghua") != platform:
+                    continue
+                a["enabled"] = bool(enabled)
+            self.save()
+            return self.public_accounts()
+
+    def _public_one(self, platform: str, username: str) -> dict[str, Any]:
+        for pub in self.public_accounts():
+            if (pub.get("platform") or "yinghua") == platform and pub.get("username") == username:
+                return pub
+        return {"platform": platform, "username": username}
+
+    def add_account(self, raw: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            platform = str(raw.get("platform") or "yinghua").strip().lower()
+            username = str(raw.get("username") or "").strip()
+            uid = str(raw.get("uid") or "").strip()
+            if not username:
+                raise ValueError("请填写学号 / 手机号")
+            for a in self.accounts:
+                if (a.get("platform") or "yinghua") != platform:
+                    continue
+                if a.get("username") == username or (platform == "chaoxing" and uid and a.get("uid") == uid):
+                    raise ValueError("这个账号已经在列表里了")
+            self.accounts.append({
+                "name": str(raw.get("name") or "").strip(),
+                "platform": platform,
+                "base_url": str(raw.get("base_url") or "").rstrip("/"),
+                "school_id": int(raw.get("school_id") or 0),
+                "username": username,
+                "password": str(raw.get("password") or ""),
+                "uid": uid if platform == "chaoxing" else "",
+                "session": str(raw.get("session") or "") if platform == "chaoxing" else "",
+                "enabled": bool(raw.get("enabled", True)),
+                "pw_broken": False, "session_broken": False,
+            })
+            self.save()
+            return self._public_one(platform, username)
+
+    def update_account(self, original: dict[str, Any], raw: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            op = str(original.get("platform") or "yinghua").strip().lower()
+            ou = str(original.get("username") or "").strip()
+            hit_i = -1
+            for i, a in enumerate(self.accounts):
+                if (a.get("platform") or "yinghua") == op and a.get("username") == ou:
+                    hit_i = i
+                    break
+            if hit_i < 0:
+                raise ValueError("要编辑的账号不存在")
+            prev = self.accounts[hit_i]
+            platform = str(raw.get("platform") or prev.get("platform") or "yinghua").strip().lower()
+            username = str(raw.get("username") or prev.get("username") or "").strip()
+            if not username:
+                raise ValueError("请填写学号 / 手机号")
+            for i, a in enumerate(self.accounts):
+                if i == hit_i:
+                    continue
+                if (a.get("platform") or "yinghua") == platform and a.get("username") == username:
+                    raise ValueError("这个账号已经在列表里了")
+            pwd = str(raw.get("password") or "")
+            if not pwd:
+                pwd = str(prev.get("password") or "")
+            session = str(prev.get("session") or "")
+            if "session" in raw:
+                session = str(raw.get("session") or "")
+            if platform != "chaoxing":
+                session = ""; uid = ""
+            else:
+                uid = str(raw.get("uid") if raw.get("uid") is not None else prev.get("uid") or "")
+            self.accounts[hit_i] = {
+                "name": str(raw.get("name") if raw.get("name") is not None else prev.get("name") or "").strip(),
+                "platform": platform,
+                "base_url": str(raw.get("base_url") if raw.get("base_url") is not None else prev.get("base_url") or "").rstrip("/"),
+                "school_id": int(raw.get("school_id") if raw.get("school_id") is not None else prev.get("school_id") or 0),
+                "username": username,
+                "password": pwd,
+                "uid": uid,
+                "session": session,
+                "enabled": bool(raw.get("enabled") if raw.get("enabled") is not None else prev.get("enabled", True)),
+                "pw_broken": bool(prev.get("pw_broken")), "session_broken": bool(prev.get("session_broken")),
+            }
+            self.save()
+            return self._public_one(platform, username)
+
+    def delete_account(self, platform: str, username: str) -> list[dict[str, Any]]:
+        with self._lock:
+            platform = str(platform or "").strip().lower()
+            self.accounts = [a for a in self.accounts
+                             if not ((a.get("platform") or "yinghua") == platform and a.get("username") == username)]
             self.save()
             return self.public_accounts()
 
     def set_accounts(self, accounts: list[dict[str, Any]]) -> None:
         """UI 保存账号：password 为空表示保留原密码。"""
         with self._lock:
-            old = {a.get("username"): a for a in self.accounts}
+            old = {(a.get("platform") or "yinghua", a.get("username")): a for a in self.accounts}
+            by_user = {a.get("username"): a for a in self.accounts}
             new = []
             for a in accounts:
                 u = str(a.get("username") or "").strip()
                 if not u:
                     continue
-                prev = old.get(u) or {}
+                platform = str(a.get("platform") or "yinghua").strip().lower()
+                prev = old.get((platform, u)) or by_user.get(u) or {}
+                session = str(a.get("session") or prev.get("session") or "")
+                if platform != "chaoxing":
+                    session = ""
                 new.append({"name": str(a.get("name") or "").strip(),
+                            "platform": platform,
                             "base_url": str(a.get("base_url") or "").rstrip("/"),
                             "school_id": int(a.get("school_id") if a.get("school_id") is not None
                                              else prev.get("school_id") or 0),
                             "username": u, "password": a.get("password") or prev.get("password", ""),
+                            "uid": str(a.get("uid") or prev.get("uid") or ""),
+                            "session": session,
                             "enabled": bool(a.get("enabled") if a.get("enabled") is not None
                                             else prev.get("enabled", True))})
             self.accounts = new
             self.save()
+
+    def upsert_qr_account(self, info: dict[str, Any]) -> dict[str, Any]:
+        """扫码成功：按 username/uid 找已有学习通账号，没有就新增；不动其它账号。"""
+        with self._lock:
+            username = str(info.get("username") or "").strip()
+            uid = str(info.get("uid") or "").strip()
+            session = str(info.get("session") or "")
+            display = str(info.get("display_name") or info.get("nickname") or "").strip()
+            if not username:
+                raise ValueError("扫码结果缺少账号标识")
+            hit = None
+            for a in self.accounts:
+                if (a.get("platform") or "yinghua") != "chaoxing":
+                    continue
+                if a.get("username") == username or (uid and a.get("uid") == uid):
+                    hit = a
+                    break
+            if hit is not None:
+                hit["session"] = session
+                hit["session_broken"] = False
+                hit["uid"] = uid
+                hit["password"] = ""       # 扫码账号不再保留旧密码
+                hit["pw_broken"] = False
+                if not hit.get("name") and display:
+                    hit["name"] = display
+                hit["enabled"] = True
+            else:
+                self.accounts.append({
+                    "name": display, "platform": "chaoxing", "base_url": "",
+                    "school_id": 0, "username": username, "password": "",
+                    "uid": uid, "session": session, "enabled": True,
+                    "pw_broken": False, "session_broken": False,
+                })
+            self.save()
+            for pub in self.public_accounts():
+                if pub.get("platform") == "chaoxing" and pub.get("username") == username:
+                    return pub
+            return {"username": username, "platform": "chaoxing", "has_session": True}
 
 
 _MUTEX_HANDLE = None

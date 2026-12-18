@@ -1,5 +1,5 @@
-// 英华学堂刷课工具 前端：600ms 拉一次 /api/state，日志按 seq 增量续拉。
-const S = { snap: null, seq: 0, cfg: null, cards: new Map(), logRows: 0, logFilter: 'all', expanded: new Set(), offline: false };
+// 学习通和英华刷课工具 前端：600ms 拉一次 /api/state，日志按 seq 增量续拉。
+const S = { snap: null, seq: 0, cfg: null, cards: new Map(), logRows: 0, logFilter: 'all', expanded: new Set(), offline: false, previews: {} };
 const $ = (id) => document.getElementById(id);
 const esc = (t) => String(t ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const pad2 = (n) => String(n).padStart(2, '0');
@@ -15,7 +15,38 @@ function fmtMin(s) {
 const spanText = (lo, hi) => (!lo && !hi) ? '—' : (hi > lo * 1.05 ? `${fmtMin(lo)}–${fmtMin(hi)}` : fmtMin(lo));
 const displayName = (a) => (a && (a.name || a.username)) || '';
 const curAccs = () => (S.cfg && S.cfg.accounts) || [];
-const blankAccount = () => ({ name: '', base_url: '', username: '', has_password: false });
+const blankAccount = () => ({ name: '', platform: 'yinghua', base_url: '', username: '', has_password: false, has_session: false });
+const PLATFORMS = () => (S.cfg && S.cfg.platforms) || [{ key: 'yinghua', label: '英华学堂 / 套壳平台', needs_base_url: true }];
+const platMeta = (key) => PLATFORMS().find((p) => p.key === key) || PLATFORMS()[0];
+const platLabel = (key) => platMeta(key).label;
+const platOptions = (cur) => PLATFORMS().map((p) =>
+  `<option value="${esc(p.key)}"${p.key === cur ? ' selected' : ''}>${esc(p.label)}</option>`).join('');
+const VIEW_KEY = 'shuake.view';
+let selectedView = localStorage.getItem(VIEW_KEY) || '';
+const viewKey = (a) => `${a.platform || 'yinghua'}:${a.username || ''}`;
+const selectedAccount = () => {
+  const accs = curAccs();
+  if (!accs.length) return null;
+  let a = accs.find((x) => viewKey(x) === selectedView);
+  if (!a) {
+    a = accs.find((x) => x.enabled !== false) || accs[0];
+    selectedView = viewKey(a);
+  }
+  return a;
+};
+function setSelectedView(key) {
+  selectedView = key;
+  try { localStorage.setItem(VIEW_KEY, key); } catch (e) { /* ignore */ }
+}
+function currentAccountData(snap) {
+  const acct = selectedAccount();
+  if (!acct) return null;
+  const key = viewKey(acct);
+  const live = ((snap && snap.accounts) || []).find((a) =>
+    a.username === acct.username && (a.platform || 'yinghua') === (acct.platform || 'yinghua'));
+  if (snap && snap.engine && snap.engine.running && live) return live;
+  return S.previews[key] || live || null;
+}
 async function api(path, body) {
   const r = await fetch(path, body === undefined ? {} : {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -45,10 +76,22 @@ async function tick() {
     }
   } finally { polling = false; setTimeout(tick, 600); }
 }
+function syncPreviews(snap) {
+  if (!(snap && snap.engine && snap.engine.running)) return;
+  for (const a of snap.accounts || []) {
+    if (!a.username) continue;
+    S.previews[viewKey(a)] = a;
+  }
+}
 function render(snap) {
   S.snap = snap;
+  syncPreviews(snap);
   const e = snap.engine, st = snap.stats, eta = snap.eta || { lo: 0, hi: 0 };
   const mode = e.mode, running = e.running, noAcc = !curAccs().length;
+  const view = currentAccountData(snap);
+  const viewCourses = (view && view.courses) || [];
+  const viewNodes = viewCourses.flatMap((c) => c.nodes || []);
+  const viewDone = viewNodes.length > 0 && viewNodes.every((n) => n.state === 'done');
   const allDone = st.total > 0 && st.done >= st.total;
   let kick = '空闲', title = '准备好了', tone = 'idle';
   if (noAcc) { kick = '未设置'; title = '还没有账号'; }
@@ -57,27 +100,47 @@ function render(snap) {
   else if (mode === 'stopping') { kick = '正在收尾'; title = '正在收尾'; }
   else if (running) { kick = '运行中'; tone = 'running'; title = eta.lo ? `还需 ${spanText(eta.lo, eta.hi)}` : '正在登录'; }
   else if (allDone) { kick = '已完成'; title = '全部刷完了'; tone = 'done'; }
+  else if (view && view.loading) { kick = '加载中'; title = '正在读取课程…'; tone = 'running'; }
+  else if (view && viewDone) { kick = '已完成'; title = '全部刷完了'; tone = 'done'; }
+  else if (view && viewCourses.length) { kick = '就绪'; title = `${viewCourses.length} 门课`; }
   else if (st.total) { kick = '就绪'; }
   $('heroKicker').textContent = kick;
   $('heroKicker').dataset.mode = tone;
   $('heroTitle').textContent = title;
   const bits = [];
-  if (noAcc) bits.push('填一次备注名、学号、密码和学校网址，以后点一下就开始');
+  if (noAcc) bits.push('点顶部「扫码登录」用学习通 App 扫码，或者点「添加账号」填账号密码');
   else if (e.error) bits.push(e.error);
-  else {
+  else if (running) {
     const courses = (snap.accounts || []).reduce((n, a) => n + (a.courses || []).length, 0);
     if (courses) bits.push(`${courses} 门课`);
     if (st.running) bits.push(`${st.running} 节在跑`);
     if (st.total) bits.push(`已完成 ${st.done}/${st.total}`);
     if (st.locked) bits.push(`${st.locked} 节待解锁`);
     if (st.failed) bits.push(`${st.failed} 节失败`);
-    if (!bits.length) bits.push('还没登录，点「开始刷课」看看有什么要刷的');
+    if (!bits.length) bits.push('正在登录…');
+  } else if (view) {
+    if (displayName(view)) bits.push(displayName(view));
+    if (view.error) bits.push(view.error);
+    if (viewCourses.length) bits.push(`${viewCourses.length} 门课`);
+    if (view.loading) bits.push('正在读取章节…');
+    if (viewCourses.length && !view.loading) {
+      const total = viewCourses.reduce((n, c) => n + (c.total || 0), 0);
+      const done = viewCourses.reduce((n, c) => n + ((c.counts && c.counts.done) || 0), 0);
+      const remain = viewCourses.reduce((n, c) => n + (c.remain || 0), 0);
+      if (total) bits.push(`已完成 ${done}/${total}`);
+      if (remain && !viewDone) bits.push(`预计 ${fmtMin(remain)}`);
+      else if (!total) bits.push('没有可加速的视频节点');
+    }
+    if (!bits.length) bits.push('还没有课程，点「开始刷课」拉取');
+  } else {
+    bits.push('点「开始刷课」拉取课程');
   }
   $('heroSub').textContent = bits.join(' · ');
   $('meta').textContent = `墙钟 ${fmtHMS(st.wall)} · 学时 ${(st.credit / 3600).toFixed(1)}h · 压缩 ${st.ratio ? st.ratio.toFixed(1) + '×' : '—'}`;
+  const idleChecked = viewCourses.length ? (view.loading ? false : viewDone) : allDone;
   const [label, act] = noAcc ? ['添加账号', 'add'] : mode === 'paused' ? ['继续', 'resume']
     : mode === 'running' ? ['暂停', 'pause'] : mode === 'stopping' ? ['正在收尾', 'none']
-    : allDone ? ['重新检查', 'start'] : ['开始刷课', 'start'];
+    : idleChecked ? ['重新检查', 'start'] : ['开始刷课', 'start'];
   $('btnStart').textContent = label;
   $('btnStart').dataset.act = act;
   $('btnStart').disabled = mode === 'stopping';
@@ -88,40 +151,63 @@ function render(snap) {
 }
 function renderChips() {
   const box = $('chips'), accs = curAccs();
-  const running = !!(S.snap && S.snap.engine && S.snap.engine.running);
-  const sig = accs.map((a) => `${a.username}:${a.name || ''}:${a.enabled ? 1 : 0}`).join('|') + (running ? '|R' : '');
+  const sel = selectedAccount();
+  const selKey = sel ? viewKey(sel) : '';
+  const sig = accs.map((a) => `${viewKey(a)}:${a.name || ''}:${a.enabled ? 1 : 0}`).join('|') + '|' + selKey;
   if (box.dataset.sig === sig) return;
   box.dataset.sig = sig;
-  box.innerHTML = accs.map((a) => `<button type="button" class="chip" aria-pressed="${a.enabled}" ${running ? 'disabled' : ''}
-    title="${running ? '运行中不能改，先停止' : esc(`${a.username}\n${a.base_url}\n点一下切换这次刷不刷它`)}"><i aria-hidden="true"></i><span>${esc(displayName(a))}</span></button>`).join('');
-  [...box.children].forEach((b, i) => b.addEventListener('click', () => toggleAccount(accs[i].username, !accs[i].enabled)));
-}
-async function toggleAccount(username, enabled) {
-  try {
-    const r = await api('/api/accounts/toggle', { username, enabled });
-    if (!r.ok) return toast(r.error || '操作失败', 'error');
-    S.cfg.accounts = r.accounts;
-    $('chips').dataset.sig = '';
-    renderChips();
-    if (S.snap) renderBoard(S.snap);
-  } catch (e) { toast('操作失败：' + e.message, 'error'); }
+  box.innerHTML = accs.map((a) => {
+    const p = a.platform || 'yinghua';
+    return `<button type="button" class="chip" data-on="${a.enabled ? 1 : 0}" aria-pressed="${viewKey(a) === selKey}"
+      title="${esc(`${displayName(a)}\n${platLabel(p)}\n${a.username}\n${a.enabled ? '参与刷课' : '未参与刷课（在管理账号里勾选）'}\n点一下查看这个账号`)}"><i aria-hidden="true"></i><em class="chip-tag">${platShort(p)}</em><span>${esc(displayName(a))}</span></button>`;
+  }).join('');
+  [...box.children].forEach((b, i) => b.addEventListener('click', () => selectAccount(viewKey(accs[i]))));
 }
 const enabledUsers = () => curAccs().filter((a) => a.enabled).map((a) => a.username);
+function selectAccount(key, opts = {}) {
+  setSelectedView(key);
+  $('chips').dataset.sig = '';
+  renderChips();
+  if (S.snap) render(S.snap);
+  const acct = selectedAccount();
+  if (acct) {
+    const pv = S.previews[key];
+    if (opts.refresh || !pv || pv.error) loadPreview(acct, !!opts.refresh);
+  }
+}
+function ensureInitialPreview() {
+  const acct = selectedAccount();
+  if (!acct) return;
+  const key = viewKey(acct);
+  if (!S.previews[key]) loadPreview(acct, false);
+}
 function renderBoard(snap) {
-  const board = $('board'), accounts = snap.accounts || [];
-  if (!accounts.length) {
-    if (board.dataset.mode === 'placeholder') return;
+  const board = $('board');
+  const acct = selectedAccount();
+  const data = currentAccountData(snap);
+  if (!data) {
     board.dataset.mode = 'placeholder';
-    board.innerHTML = curAccs().map((a) => `<div class="course"><div class="course-row" style="cursor:default">
-      <span class="c-name"><b>${esc(displayName(a))}</b><small>${esc(a.username)} · ${esc(a.base_url)}</small></span>
-      <span class="c-pct">—</span><span class="c-eta">待启动</span></div></div>`).join('');
+    board.innerHTML = acct ? `<div class="course"><div class="course-row" style="cursor:default">
+      <span class="c-name"><b>${esc(displayName(acct))}</b><small>${esc(acct.username)} · ${esc(platLabel(acct.platform || 'yinghua'))}</small></span>
+      <span class="c-pct">—</span><span class="c-eta">待加载</span></div></div>` : '';
+    board.scrollTop = 0; S.cards.clear();
+    return;
+  }
+  const courses = data.courses || [];
+  if (!courses.length) {
+    board.dataset.mode = 'placeholder';
+    const status = data.loading ? '正在读取课程…' : (data.error ? '加载失败' : '暂无课程');
+    board.innerHTML = `<div class="course"><div class="course-row" style="cursor:default">
+      <span class="c-name"><b>${esc(displayName(data))}</b><small>${esc(data.username || '')} · ${esc(platLabel(data.platform || 'yinghua'))}</small></span>
+      <span class="c-pct">—</span><span class="c-eta">${esc(status)}</span></div>
+      ${data.error ? `<div class="c-detail" style="padding:0 24px 12px;color:var(--red)">${esc(data.error)}</div>` : ''}</div>`;
     board.scrollTop = 0; S.cards.clear();
     return;
   }
   if (board.dataset.mode !== 'live') { board.dataset.mode = 'live'; board.innerHTML = ''; board.scrollTop = 0; S.cards.clear(); }
   const seen = new Set();
-  for (const acct of accounts) for (const c of acct.courses || []) {
-    const key = `${acct.username}/${c.id}`;
+  for (const c of courses) {
+    const key = `${data.username}/${c.id}`;
     seen.add(key);
     updateCourse(ensureCourse(key, board), c);
   }
@@ -165,13 +251,23 @@ function ensureCourse(key, board) {
   return card;
 }
 function updateCourse(card, c) {
+  if (c.loaded === false) {
+    card.root.dataset.done = '0';
+    card.name.textContent = c.name;
+    card.sub.textContent = '正在读取章节…';
+    card.pct.textContent = '—';
+    card.eta.textContent = '加载中';
+    card.bar.style.setProperty('--p', '0');
+    return;
+  }
   const done = c.total > 0 && c.done_pct >= 0.999;
   const groups = c.total ? chapterGroups(c.nodes) : [];
   card.root.dataset.done = done ? '1' : '0';
   card.name.textContent = c.name;
-  card.sub.textContent = c.total ? `${groups.length} 章 · ${c.total} 节` : '只有实践 / 作业节点，没有可加速的视频';
+  card.sub.textContent = c.error ? `加载失败：${c.error}`
+    : (c.total ? `${groups.length} 章 · ${c.total} 节` : '只有实践 / 作业节点，没有可加速的视频');
   card.pct.textContent = c.total ? Math.round(c.avg_p * 100) + '%' : '—';
-  card.eta.textContent = courseEta(c, done);
+  card.eta.textContent = c.error ? '' : courseEta(c, done);
   card.bar.style.setProperty('--p', String(c.avg_p || 0));
   if (!c.total) return;
   const sig = groups.map((g) => g.name + ':' + g.nodes.map((n) => n.id).join(',')).join('|');
@@ -245,13 +341,15 @@ async function control(action, okText, extra) {
   } catch (e) { toast('请求失败：' + e.message, 'error'); }
 }
 function startArgs() {
-  if (!curAccs().length) { toast('还没有账号，先添加一个', 'error'); openAccounts(); return null; }
-  const only = enabledUsers();   // 一个都没勾就按全部跑
-  return only.length ? { only } : {};
+  if (!curAccs().length) { toast('还没有账号，先添加一个', 'error'); openAddAccount(); return null; }
+  const only = enabledUsers();
+  if (only.length) return { only };
+  const sel = selectedAccount();
+  return sel ? { only: [sel.username] } : {};
 }
 $('btnStart').addEventListener('click', () => {
   const act = $('btnStart').dataset.act || 'start';
-  if (act === 'add') return openAccounts();
+  if (act === 'add') return openAddAccount();
   if (act === 'pause') return control('pause', '已暂停');
   if (act === 'resume') return control('resume', '继续执行');
   if (act === 'none') return;
@@ -301,56 +399,80 @@ $('optConc').addEventListener('change', (e) => {
     } catch (err) { toast('改并发失败：' + err.message, 'error'); }
   }, 120);
 });
-function setSheet(id, open) {
+function setSheet(id, open, refresh = false) {
   const el = $(id);
+  if (!el) return;
   el.classList.toggle('open', open);
   el.setAttribute('aria-hidden', open ? 'false' : 'true');
-  if (open) { el.querySelector('.sheet-box').focus(); loadConfig(); }
+  if (open) {
+    const box = el.querySelector('.sheet-box');
+    if (box) box.focus();
+    if (refresh) loadConfig();
+  }
 }
-const openSettings = () => setSheet('settings', true);
+const openSettings = () => setSheet('settings', true, true);
 const closeSettings = () => setSheet('settings', false);
-const openAccounts = () => setSheet('accounts', true);
-const closeAccounts = () => { setSheet('accounts', false); loadConfig(); };  // 丢弃未保存的编辑
+const closeAccountForm = () => setSheet('accountForm', false);
+const closeManage = () => setSheet('manage', false);
+const platShort = (key) => (key === 'chaoxing' ? '学' : '英');
+let formMode = 'add';
+let formOriginal = null;
 async function loadConfig() {
   try {
     const cfg = S.cfg = await api('/api/config');
     $('aboutText').textContent = `${cfg.app.name} v${cfg.app.version} · 配置 ${cfg.paths.base}`;
     paintConc(Number((cfg.global || {}).concurrency || 8));
-    renderAccounts(cfg.accounts || []);
     const urls = [...new Set((cfg.accounts || []).map((a) => a.base_url).filter(Boolean))];
     $('urlList').innerHTML = urls.map((u) => `<option value="${esc(u)}"></option>`).join('');
     renderChips();
-    if (S.snap) renderBoard(S.snap);
+    if ($('manage') && $('manage').classList.contains('open')) renderManageList(cfg.accounts || []);
+    if (S.snap) render(S.snap);
   } catch (e) { toast('读取配置失败：' + e.message, 'error'); }
 }
 const EYE = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.4 8s2.5-4.3 6.6-4.3S14.6 8 14.6 8s-2.5 4.3-6.6 4.3S1.4 8 1.4 8Z" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="8" cy="8" r="1.9" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>';
 const EYE_OFF = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.4 8s2.5-4.3 6.6-4.3S14.6 8 14.6 8s-2.5 4.3-6.6 4.3S1.4 8 1.4 8Z" fill="none" stroke="currentColor" stroke-width="1.2" opacity=".45"/><path d="M2.6 13 13.4 3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>';
-function renderAccounts(accounts) {
-  const box = $('accountList');
-  box.innerHTML = '';
-  (accounts.length ? accounts : [blankAccount()]).forEach((a) => box.appendChild(accountCard(a)));
-}
-function accountCard(a) {
+function accountCard(a, opts = {}) {
   const card = document.createElement('div');
   card.className = 'acc-card';
-  card.innerHTML = `<label class="fld"><span class="fld-l">备注名</span>
-      <input class="i-name" maxlength="24" autocomplete="off" placeholder="比如：我的刷课号" value="${esc(a.name || '')}"></label>
-    <div class="fld-row"><label class="fld"><span class="fld-l">学号</span>
+  card.dataset.uid = a.uid || '';
+  card.innerHTML = `<div class="fld-row"><label class="fld"><span class="fld-l">平台</span>
+      <select class="i-plat">${platOptions(a.platform || 'yinghua')}</select></label>
+      <label class="fld"><span class="fld-l">备注名</span>
+      <input class="i-name" maxlength="24" autocomplete="off" placeholder="比如：我的刷课号" value="${esc(a.name || '')}"></label></div>
+    <div class="fld-row"><label class="fld"><span class="fld-l lbl-user">学号</span>
         <input class="i-user" autocomplete="off" placeholder="登录用的学号" value="${esc(a.username || '')}"></label>
       <div class="fld"><span class="fld-l">密码</span><span class="fld-pass">
         <input class="i-pass" type="password" autocomplete="new-password" aria-label="密码" placeholder="${a.broken ? '这台电脑解不开，请重新输入' : '登录密码'}" value="${esc(a.password || '')}">
         <button type="button" class="eye" aria-label="显示密码" aria-pressed="false">${EYE}</button></span>
         ${a.broken ? '<p class="fld-hint bad">密码是在别的电脑上存的，这里解不开；重新填一次就能用。</p>' : ''}</div></div>
-    <label class="fld"><span class="fld-l">网址</span>
+    <label class="fld wrap-base"><span class="fld-l">网址</span>
       <input class="i-base" list="urlList" autocomplete="off" placeholder="https://学校教务平台地址" value="${esc(a.base_url || '')}"></label>
-    <p class="fld-hint">填学校教务平台的首页地址，例如 https://jw.xxx.edu.cn；不要带 /api 或登录页路径，末尾斜杠可以不写。</p>
-    <div class="acc-foot"><button class="btn sm b-test">测试登录</button><span class="acc-result"></span>
-      <span class="spacer"></span><button class="btn sm b-del">删除</button></div>`;
+    <p class="fld-hint wrap-base">填学校教务平台的首页地址，例如 https://jw.xxx.edu.cn；不要带 /api 或登录页路径，末尾斜杠可以不写。</p>
+    <p class="fld-hint plat-note"></p>
+    <p class="fld-hint qr-state"></p>
+    <div class="acc-foot"><button class="btn sm b-test">测试登录</button>
+      <label class="acc-on"><input type="checkbox" class="i-on" ${a.enabled !== false ? 'checked' : ''}>参与刷课</label>
+      <span class="acc-result"></span></div>`;
   const q = (s) => card.querySelector(s);
-  q('.b-del').addEventListener('click', () => {
-    card.remove();
-    if (!$('accountList').children.length) $('accountList').appendChild(accountCard(blankAccount()));
-  });
+  const syncPlat = () => {
+    const meta = platMeta(q('.i-plat').value);
+    card.querySelectorAll('.wrap-base').forEach((el) => { el.style.display = meta.needs_base_url ? '' : 'none'; });
+    const note = q('.plat-note');
+    note.textContent = meta.note || '';
+    note.style.display = meta.note ? '' : 'none';
+    const isXxt = meta.key === 'chaoxing';
+    q('.lbl-user').textContent = isXxt ? '手机号 / 账号' : '学号';
+    q('.i-user').placeholder = isXxt ? '学习通绑定的手机号或账号' : '登录用的学号';
+    const qs = q('.qr-state');
+    qs.style.display = isXxt ? '' : 'none';
+    qs.dataset.kind = ''; qs.textContent = '';
+    if (isXxt) {
+      if (a.session_broken) { qs.dataset.kind = 'bad'; qs.textContent = '扫码会话在这台电脑解不开，请重新扫码'; }
+      else if (a.has_session) { qs.dataset.kind = 'ok'; qs.textContent = '已绑定扫码登录（免密码）'; }
+    }
+  };
+  q('.i-plat').addEventListener('change', syncPlat);
+  syncPlat();
   const pass = q('.i-pass'), eye = q('.eye');
   eye.addEventListener('click', () => {
     const show = pass.type === 'password';
@@ -364,7 +486,9 @@ function accountCard(a) {
     btn.disabled = true; out.textContent = '登录中…'; out.dataset.kind = '';
     try {
       const r = await api('/api/test-login', { account: {
-        base_url: q('.i-base').value.trim(), username: q('.i-user').value.trim(), password: pass.value } });
+        platform: q('.i-plat').value, base_url: q('.i-base').value.trim(),
+        username: q('.i-user').value.trim(), password: pass.value,
+        uid: card.dataset.uid || '' } });
       if (r.ok) {
         out.dataset.kind = 'ok'; out.textContent = `登录成功 · ${r.courses} 门在学`;
         toast(`登录成功，${r.courses} 门在学：${(r.names || []).join('、')}`, 'ok');
@@ -374,42 +498,301 @@ function accountCard(a) {
   });
   return card;
 }
-const collectAccounts = () => [...document.querySelectorAll('#accountList .acc-card')].map((c) => ({
-  name: c.querySelector('.i-name').value.trim(), username: c.querySelector('.i-user').value.trim(),
-  password: c.querySelector('.i-pass').value, base_url: c.querySelector('.i-base').value.trim(),
-})).filter((a) => a.username);
+const collectFormAccount = (c) => ({
+  name: c.querySelector('.i-name').value.trim(),
+  username: c.querySelector('.i-user').value.trim(),
+  password: c.querySelector('.i-pass').value,
+  base_url: c.querySelector('.i-base').value.trim(),
+  platform: c.querySelector('.i-plat').value,
+  uid: c.dataset.uid || '',
+  enabled: c.querySelector('.i-on').checked,
+});
+function openAddAccount() {
+  formMode = 'add'; formOriginal = null;
+  $('accountFormTitle').textContent = '添加账号';
+  $('accountFormNote').textContent = '这里只会出现这一个新账号，不会把之前的账号带出来。填完点保存；学习通也可以直接点顶部「扫码登录」。';
+  $('btnFormSave').textContent = '添加账号';
+  const box = $('accountFormBox');
+  box.innerHTML = '';
+  box.appendChild(accountCard(blankAccount(), { mode: 'add' }));
+  setSheet('accountForm', true);
+}
+function openEditAccount(a) {
+  formMode = 'edit';
+  formOriginal = { platform: a.platform || 'yinghua', username: a.username || '' };
+  $('accountFormTitle').textContent = '编辑账号';
+  $('accountFormNote').textContent = '只修改这一个账号。密码留空表示保持原密码不变；学习通扫码账号改备注名即可，不必填密码。';
+  $('btnFormSave').textContent = '保存修改';
+  const box = $('accountFormBox');
+  box.innerHTML = '';
+  box.appendChild(accountCard(a, { mode: 'edit' }));
+  closeManage();
+  setSheet('accountForm', true);
+}
+async function openManageAccounts() {
+  await loadConfig();
+  renderManageList(S.cfg.accounts || []);
+  setSheet('manage', true);
+}
+function renderManageList(accounts) {
+  const box = $('manageList');
+  if (!box) return;
+  box.innerHTML = '';
+  if (!accounts.length) {
+    box.innerHTML = '<p class="note">还没有账号。点顶部「＋ 添加账号」或「扫码登录」添加。</p>';
+    return;
+  }
+  for (const a of accounts) {
+    const plat = a.platform || 'yinghua';
+    const row = document.createElement('div');
+    row.className = 'manage-row';
+    const status = a.has_session ? '扫码会话' : (a.has_password ? '密码登录' : '未登录');
+    row.innerHTML = `<span class="mg-badge">${plat === 'chaoxing' ? '学习通' : '英华'}</span>
+      <span class="mg-main"><b>${esc(displayName(a))}</b><small>${esc(a.username)} · ${esc(status)}${a.enabled === false ? ' · 不参与刷课' : ''}</small></span>
+      <label class="acc-on"><input type="checkbox" class="mg-on" ${a.enabled !== false ? 'checked' : ''}>参与刷课</label>
+      <button class="btn sm mg-edit">编辑</button>
+      <button class="btn sm mg-del">删除</button>`;
+    row.querySelector('.mg-on').addEventListener('change', async (e) => {
+      const on = e.target.checked;
+      try {
+        const r = await api('/api/accounts/toggle', { platform: plat, username: a.username, enabled: on });
+        if (!r.ok) throw new Error(r.error || '操作失败');
+        S.cfg.accounts = r.accounts;
+        $('chips').dataset.sig = '';
+        renderChips();
+        renderManageList(r.accounts);
+        if (S.snap) render(S.snap);
+      } catch (err) {
+        e.target.checked = !on;
+        toast('操作失败：' + err.message, 'error');
+      }
+    });
+    row.querySelector('.mg-edit').addEventListener('click', () => openEditAccount(a));
+    let armed = false, timer = 0;
+    const delBtn = row.querySelector('.mg-del');
+    delBtn.addEventListener('click', async () => {
+      if (!armed) {
+        armed = true; delBtn.classList.add('armed'); delBtn.textContent = '确认删除';
+        timer = setTimeout(() => { armed = false; delBtn.classList.remove('armed'); delBtn.textContent = '删除'; }, 3000);
+        return;
+      }
+      clearTimeout(timer);
+      delBtn.disabled = true;
+      try {
+        const r = await api('/api/accounts/delete', { platform: plat, username: a.username });
+        if (!r.ok) throw new Error(r.error || '删除失败');
+        const key = viewKey(a);
+        delete S.previews[key];
+        clearTimeout(previewTimers[key]); delete previewTimers[key];
+        previewForce.delete(key);
+        S.cfg.accounts = r.accounts;
+        if (selectedView === key) {
+          const next = r.accounts.find((x) => x.enabled !== false) || r.accounts[0];
+          setSelectedView(next ? viewKey(next) : '');
+        }
+        $('chips').dataset.sig = '';
+        renderChips();
+        renderManageList(r.accounts);
+        if (S.snap) render(S.snap);
+        if (selectedAccount()) ensureInitialPreview();
+        toast('账号已删除', 'ok');
+      } catch (err) {
+        delBtn.disabled = false;
+        toast('删除失败：' + err.message, 'error');
+      }
+    });
+    box.appendChild(row);
+  }
+}
+
+const QR = { sid: '', timer: 0, seq: 0 };
+const previewTimers = {};
+const previewForce = new Set();
+async function loadPreview(acct, force = false) {
+  if (!acct || !acct.username) return;
+  const key = viewKey(acct);
+  if (!S.previews) S.previews = {};
+  const pv = S.previews[key];
+  if (!force && pv && !pv.loading && !pv.error) return;
+  if (!force && previewTimers[key]) return;
+  if (force) {
+    clearTimeout(previewTimers[key]); delete previewTimers[key];
+    previewForce.add(key);
+    S.previews[key] = { ...acct, courses: [], loading: true, preview: true, error: '' };
+  } else if (!pv) {
+    previewForce.add(key);
+    S.previews[key] = { ...acct, courses: [], loading: true, preview: true, error: '' };
+  }
+  if (S.snap) render(S.snap);
+  try {
+    const r = await api('/api/account/preview', {
+      username: acct.username, platform: acct.platform || 'yinghua', refresh: previewForce.has(key),
+    });
+    previewForce.delete(key);
+    if (r.ok && r.account) S.previews[key] = r.account;
+    else S.previews[key] = { ...(S.previews[key] || acct), courses: [], loading: false, error: r.error || '加载失败', preview: true };
+  } catch (e) {
+    previewForce.delete(key);
+    S.previews[key] = { ...(S.previews[key] || acct), courses: [], loading: false, error: e.message || String(e), preview: true };
+  }
+  const cur = S.previews[key];
+  if (S.snap) {
+    const sel = selectedAccount();
+    if (sel && viewKey(sel) === key) render(S.snap);
+    else renderChips();
+  }
+  if (cur && cur.loading) {
+    previewTimers[key] = setTimeout(() => { delete previewTimers[key]; loadPreview(acct, false); }, 700);
+  }
+}
+function cancelQrPolling() {
+  QR.seq += 1;
+  if (QR.timer) { clearTimeout(QR.timer); QR.timer = 0; }
+  QR.sid = '';
+  return QR.seq;
+}
+function closeQrModal() {
+  cancelQrPolling();
+  $('qrModal').classList.remove('open');
+  $('qrModal').setAttribute('aria-hidden', 'true');
+}
+function openQrModal() {
+  $('qrModal').classList.add('open');
+  $('qrModal').setAttribute('aria-hidden', 'false');
+  const box = $('qrModal').querySelector('.sheet-box');
+  if (box) box.focus();
+  startQr();
+}
+async function startQr() {
+  const my = cancelQrPolling();
+  const img = $('qrImage'), status = $('qrStatus'), refresh = $('btnQrRefresh');
+  img.style.visibility = 'hidden'; img.removeAttribute('src');
+  status.dataset.kind = ''; status.textContent = '正在生成二维码…';
+  refresh.disabled = true;
+  try {
+    const r = await api('/api/qr/start', {});
+    if (my !== QR.seq) return;
+    if (!r.ok) throw new Error(r.error || '二维码生成失败');
+    QR.sid = r.sid;
+    img.src = r.image; img.style.visibility = 'visible';
+    status.textContent = '请用学习通 App 扫描二维码';
+    refresh.disabled = false;
+    pollQr(my);
+  } catch (e) {
+    if (my !== QR.seq) return;
+    status.dataset.kind = 'bad'; status.textContent = e.message || String(e);
+    refresh.disabled = false;
+  }
+}
+async function pollQr(my) {
+  if (my !== QR.seq || !QR.sid) return;
+  try {
+    const r = await api('/api/qr/poll', { sid: QR.sid });
+    if (my !== QR.seq) return;
+    const status = $('qrStatus');
+    if (!r.ok) {
+      status.dataset.kind = 'bad'; status.textContent = r.message || '轮询失败';
+    } else if (r.state === 'success') {
+      QR.seq += 1; QR.timer = 0; QR.sid = '';
+      closeQrModal();
+      const account = r.account || { username: r.username || '', platform: 'chaoxing', name: r.display_name || '' };
+      toast('扫码登录成功，已自动切换账号', 'ok');
+      closeAccountForm();
+      closeManage();
+      await loadConfig();
+      const key = viewKey(account);
+      setSelectedView(key);
+      $('chips').dataset.sig = '';
+      renderChips();
+      if (S.snap) render(S.snap);
+      loadPreview(account, true);
+      return;
+    } else if (r.state === 'scanned') {
+      status.dataset.kind = 'ok'; status.textContent = r.message || '已扫码，请在手机上确认登录';
+    } else if (r.state === 'waiting') {
+      status.dataset.kind = ''; status.textContent = r.message || '请用学习通 App 扫描二维码';
+    } else if (r.state === 'expired' || r.state === 'cancelled') {
+      QR.seq += 1; QR.timer = 0; QR.sid = '';
+      status.dataset.kind = 'bad'; status.textContent = r.message || '二维码已失效，请刷新';
+      $('qrImage').style.visibility = 'hidden';
+      $('btnQrRefresh').disabled = false;
+      return;
+    } else if (r.state === 'error') {
+      status.dataset.kind = 'bad'; status.textContent = r.message || '扫码登录失败';
+    }
+  } catch (e) {
+    if (my !== QR.seq) return;
+    const status = $('qrStatus');
+    status.dataset.kind = 'bad'; status.textContent = '网络异常：' + (e.message || e);
+  }
+  if (my === QR.seq) QR.timer = setTimeout(() => pollQr(my), 2000);
+}
+$('btnCloseQr').addEventListener('click', closeQrModal);
+$('btnQrRefresh').addEventListener('click', () => startQr());
+$('qrModal').addEventListener('click', (e) => { if (e.target.id === 'qrModal') closeQrModal(); });
 $('btnSettings').addEventListener('click', openSettings);
-$('btnAddAcc').addEventListener('click', openAccounts);
+$('btnAddAcc').addEventListener('click', openAddAccount);
+$('btnQrTop').addEventListener('click', openQrModal);
+$('btnManageAcc').addEventListener('click', openManageAccounts);
 $('btnCloseSettings').addEventListener('click', closeSettings);
 $('btnCloseSettings2').addEventListener('click', closeSettings);
-$('btnCloseAccounts').addEventListener('click', closeAccounts);
-$('btnAccCancel').addEventListener('click', closeAccounts);
-$('btnAddAccount').addEventListener('click', () => {
-  const first = $('accountList').querySelector('.acc-card');
-  if (first && !['.i-user', '.i-name', '.i-base'].some((s) => first.querySelector(s).value.trim())) {
-    return first.querySelector('.i-name').focus();   // 只有一张空卡时别叠一张
-  }
-  const card = accountCard(blankAccount());
-  $('accountList').appendChild(card);
-  card.querySelector('.i-name').focus();
-});
+$('btnCloseForm').addEventListener('click', closeAccountForm);
+$('btnFormCancel').addEventListener('click', closeAccountForm);
+$('btnCloseManage').addEventListener('click', closeManage);
+$('btnManageClose').addEventListener('click', closeManage);
 $('settings').addEventListener('click', (e) => { if (e.target.id === 'settings') closeSettings(); });
-$('accounts').addEventListener('click', (e) => { if (e.target.id === 'accounts') closeAccounts(); });
-$('btnAccSave').addEventListener('click', async () => {
-  const btn = $('btnAccSave');
+$('accountForm').addEventListener('click', (e) => { if (e.target.id === 'accountForm') closeAccountForm(); });
+$('manage').addEventListener('click', (e) => { if (e.target.id === 'manage') closeManage(); });
+$('chips').addEventListener('wheel', (e) => {
+  if (!e.deltaY) return;
+  e.currentTarget.scrollLeft += e.deltaY;
+  e.preventDefault();
+}, { passive: false });
+$('btnFormSave').addEventListener('click', async () => {
+  const btn = $('btnFormSave');
+  const card = $('accountFormBox').querySelector('.acc-card');
+  if (!card) return;
+  const data = collectFormAccount(card);
+  if (!data.username) { toast('请填写学号 / 手机号', 'error'); return; }
   btn.disabled = true;
   try {
-    S.cfg = await api('/api/config', { accounts: collectAccounts() });
-    toast('账号已保存', 'ok');
-    setSheet('accounts', false);
-    renderChips();
-    if (S.snap) renderBoard(S.snap);
+    const wasAdd = formMode === 'add';
+    const r = wasAdd
+      ? await api('/api/accounts/add', { account: data })
+      : await api('/api/accounts/update', { original: formOriginal, account: data });
+    if (!r.ok) throw new Error(r.error || '保存失败');
+    const saved = r.account;
+    const newKey = viewKey(saved);
+    let switchTo = wasAdd;
+    if (!wasAdd && formOriginal) {
+      const oldKey = viewKey(formOriginal);
+      delete S.previews[oldKey];
+      clearTimeout(previewTimers[oldKey]); delete previewTimers[oldKey];
+      previewForce.delete(oldKey);
+      if (selectedView === oldKey) { switchTo = true; setSelectedView(newKey); }
+    }
+    delete S.previews[newKey];
+    clearTimeout(previewTimers[newKey]); delete previewTimers[newKey];
+    previewForce.delete(newKey);
+    S.cfg.accounts = r.accounts;
+    closeAccountForm();
+    await loadConfig();
+    if (switchTo) {
+      setSelectedView(newKey);
+      $('chips').dataset.sig = '';
+      renderChips();
+      if (S.snap) render(S.snap);
+      loadPreview(saved, true);
+    }
+    toast(wasAdd ? '账号已添加并切换' : '账号已更新', 'ok');
   } catch (e) { toast('保存失败：' + e.message, 'error'); }
   btn.disabled = false;
 });
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
-  if ($('accounts').classList.contains('open')) return closeAccounts();
+  if ($('qrModal').classList.contains('open')) return closeQrModal();
+  if ($('accountForm').classList.contains('open')) return closeAccountForm();
+  if ($('manage').classList.contains('open')) return closeManage();
   if ($('settings').classList.contains('open')) return closeSettings();
 });
 window.addEventListener('error', (e) => {
@@ -425,7 +808,9 @@ window.addEventListener('unhandledrejection', (e) => {
   await loadConfig();
   const hash = location.hash;   // 深链只用来截图/调试，用完清掉
   if (hash === '#settings') openSettings();
-  else if (hash === '#accounts') openAccounts();
+  else if (hash === '#manage') openManageAccounts();
+  else if (hash === '#accounts') openAddAccount();
   if (hash) history.replaceState(null, '', location.pathname);
   tick();
+  ensureInitialPreview();
 })();
