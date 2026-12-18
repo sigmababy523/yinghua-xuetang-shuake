@@ -37,7 +37,7 @@ public class WinShot {
 }
 "@
 
-$procs = Get-Process -Name 英华学堂刷课工具 -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }
+$procs = Get-Process -Name 学习通和英华刷课工具 -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }
 if (-not $procs) { Write-Output "no-window"; exit 1 }
 $hwnd = $procs[0].MainWindowHandle
 Write-Output ("hwnd=" + $hwnd + " title=" + $procs[0].MainWindowTitle)
