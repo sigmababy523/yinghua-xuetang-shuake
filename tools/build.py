@@ -49,10 +49,11 @@ def build(onedir: bool = False, clean: bool = True, name: str = '学习通和英
         "--collect-submodules", "webview",
         "--collect-submodules", "pystray",
         "--collect-submodules", "playwright",
+        "--collect-submodules", "onnxruntime",
+        "--add-data", f"{os.path.join(ROOT, 'app', 'core', 'captcha_assets')}{os.pathsep}captcha_assets",
         # 这些是没被用到的重依赖，剔掉能省十几兆
         "--exclude-module", "tkinter",
         "--exclude-module", "matplotlib",
-        "--exclude-module", "numpy",
         "--exclude-module", "scipy",
         "--exclude-module", "pandas",
         "--exclude-module", "PIL.ImageQt",
