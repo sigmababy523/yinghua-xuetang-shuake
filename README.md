@@ -50,6 +50,14 @@
   - `python tools/dev_fallback_test.py`：不联网，用假 provider 验证路由（ff_1 直接兜底、协议被拒/未通过后自动兜底、兜底失败不伪造完成、关闭开关保持原行为、英华绝不进入第二方案）。
   - `python tools/dev_fallback_browser_test.py`：本地 HTTP 假页面 + 6 秒 WAV，真实启动 Edge；页面脚本不停把倍速写回 1× 并 `pause()`，验证守护下仍约 1 秒真实播完、页面始终只读到 1×，以及服务端不确认时返回失败。
 
+### 验证码自动处理（v2.6.0）
+
+- **素材说明**：`ort.min.js` 只是微软 ONNX Runtime Web v1.17.0 通用运行时，不含任何验证码弹窗检测、填表或提交代码；`ort-wasm.wasm` 是它的 WebAssembly 后端。`common.onnx` 是 ddddocr 通用 CRNN OCR 模型（输入 `input1 [1,1,64,W]` 单通道灰度，输出 `output [1,seqlen]` token 下标，8210 类含空字符），`charsets.json` 是字符表。桌面端用原生 `onnxruntime` CPU，不加载浏览器 wasm。
+- **本地 OCR**：新增 `app/core/captcha.py`。图片/Canvas 截图 → 透明白底合成 → 灰度 → 动态宽度双线性缩放到高 64 → /255 → ONNX → CTC 去重去 blank → 字符表映射；支持算术题（如 `3+5=?` → `8`）。图片只在内存处理，不上传。
+- **学习通第二方案**：`chaoxing_fallback.py` 播放循环每约 2 秒调用 `BrowserCaptchaAssistant.tick(page)`，在所有框架中查找可见且靠近输入框的 `img/canvas` 图形码（按 src/alt/id/class/上下文关键词评分），ElementHandle 截图 → 本地 OCR → 通过原生 `HTMLInputElement.value` setter 填入并派发 `input/change/keyup` → 优先 Enter、再找确认/提交按钮点击；最多尝试 4 次并写日志。支持常见字符/算术图形码。**滑块、点选、旋转、人脸抓拍不在 OCR 能力内，不会硬猜**；这类仍会由第一/第二方案失败/人工处理，避免把验证码点爆。
+- **英华 / 协议层**：`Platform` 检测“验证码/滑块/人机验证/captcha”等提示。登录返回带图片的验证码（data URL/base64/bytes）时尝试本地 OCR 并把答案写入 `imgCode`、同步新的 `imgSign` 重试一次；识别失败或不支持则 `AuthFailed` 跳过该账号。已登录后的接口若要求人机验证，抛出 `CaptchaRequired`，引擎把节点标 `captcha_skipped` 并写明“人机验证已跳过”，不再循环请求同一风控接口。
+- **模型部署**：Release exe 已内嵌 `common.onnx + charsets.json`（PyInstaller `captcha_assets`）。源码运行把它们放到 `app/core/captcha_assets/`，或 exe 同目录 `models/`，或设环境变量 `STUDYFLOW_CAPTCHA_DIR`。`tools/dev_captcha_test.py` 用合成图验证 OCR、dataURL 与真实 Edge 自动填交。
+
 ## 它为什么快
 
 平台的单节学时上限是"该节学习记录创建以来的真实经过时间"，所以单节提不了速，唯一能改的是**同时进行多少节**：每个节点各自计时，一起走就把整门课的墙钟压成最长那一节。
@@ -182,8 +190,8 @@ docs/               截图
 - 英华侧只支持返回上述接口字段的教务平台（`/api/login.json`、`/api/course.json`、`/api/course/chapter.json`、`/api/node/video.json`、`/api/node/study.json`）。
 - 学习通侧目前只处理视频/音频任务点；文档、直播回放、章节测验、作业、考试不在自动范围内（照旧手动做）。
 - 学习通的章节解析依赖 `studentcourse` 页面的 `id="cur<knowledgeid>"` 结构，平台改版会让它拉不到章节；任务点解析依赖 `knowledge/cards` 的 `attachments` 字段。两处都做了失败跳过，不会崩，但会表现为「0 节」。
-- 学习通第一方案上报没有做设备指纹签名（`schild`/IMEI），也没有过人脸抓拍与滑块验证码：遇到 403 或无 dtoken 会按未解锁退避/失败，重试用尽后若第二方案开启则转真实播放兜底。第二方案依赖页面 DOM 与 StudyFlow 守护，遇到人脸抓拍/身份确认/服务端不认 `ff_1` 仍会失败，需要本人处理。
-- v2.5.0 为源码更新；仓库已有的 v2.0.0 Release exe 是旧构建，不包含第二方案。需要用 `python tools/build.py` 重新打包，或直接源码运行。
+- 学习通第一方案上报没有做动态设备指纹签名，也没有过人脸抓拍与滑块验证码：遇到 403 或无 dtoken 会按未解锁退避/失败，重试用尽后若第二方案开启则转真实播放兜底。第二方案依赖页面 DOM 与 StudyFlow 守护，遇到人脸抓拍/身份确认/服务端不认 `ff_1` 仍会失败，需要本人处理。
+- v2.6.0 已重新打包并发布 Release exe（内嵌 OCR 模型）；仓库 v2.0.0/v2.4.0 是旧构建。
 - 学习通扫码登录的会话 Cookie 存在本机 `config.json`（DPAPI 加密），换电脑或换 Windows 账户解不开，需要重新扫码。二维码由学习通官方登录页生成，有效期约 3 分钟。
 - 同一账号不要同时在两处刷（登录互踢）；程序用互斥体挡了双开。
 - 学时曲线不自然：一门课在几十分钟里报出几百分钟学时，平台若做在线时长比对能看出来——这是方法本身的风险，不是实现的 bug。
