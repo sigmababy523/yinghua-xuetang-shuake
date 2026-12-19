@@ -28,6 +28,10 @@ class Transport(ProviderError):
     """网络层失败，可重试。"""
 
 
+class CaptchaRequired(ProviderError):
+    """平台要求验证码/滑块/人机验证，自动方案无法通过时跳过该任务，避免继续触发风控。"""
+
+
 @dataclass
 class Progress:
     p: float = 0.0          # 0..1
