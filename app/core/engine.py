@@ -129,7 +129,75 @@ class Engine:
                 {"username": acct.username, "password": acct.password, "base_url": acct.base_url,
                  "platform": acct.platform, "school_id": acct.school_id,
                  "session": acct.session, "uid": acct.uid}, stop_event=self._stop)
+            self._sync_fallback(prov)
         return prov
+
+    # --- 学习通第二方案（StudyFlow 真实播放兜底）；英华等其它 provider 不进入 ---------
+    def _sync_fallback(self, prov: Provider) -> None:
+        if getattr(prov, "playback_fallback", False):
+            prov.fallback_enabled = bool(getattr(self.cfg, "cx_fallback", True))
+            prov.fallback_speed = float(getattr(self.cfg, "cx_fallback_rate", 8.0) or 8.0)
+
+    def _fallback_available(self, acct: Account, node: Node, prov: Provider | None = None) -> bool:
+        if acct.platform != "chaoxing" or not isinstance(node.raw, dict) or node.raw.get("is_audio"):
+            return False
+        prov = prov or self._provider(acct)
+        if not getattr(prov, "playback_fallback", False) or not bool(getattr(self.cfg, "cx_fallback", True)):
+            return False
+        return node.fallback not in ("done", "running", "failed")
+
+    def _run_fallback(self, acct: Account, course: Course, node: Node, prov: Provider, reason: str) -> bool:
+        """第一方案被拦截：自动切到第二方案（真实浏览器 + StudyFlow 倍速守护）。"""
+        if not self._fallback_available(acct, node, prov):
+            return False
+        self._sync_fallback(prov)
+        node.fallback, node.via, node.state = "running", "studyflow", RUNNING
+        node.next_at, node.finished_at = 0.0, 0.0
+        node.msg = f"第一方案被拦截（{reason}），已自动切换第二方案：StudyFlow 倍速真实播放"
+        self.bus.warn(node.msg, scope=acct.username, course=course.name, node=node.name)
+        last_pct = [-10]
+
+        def on_progress(info: dict[str, Any]) -> None:
+            try:
+                dur, pos, p = float(info.get("duration") or 0), float(info.get("time") or 0), float(info.get("progress") or 0)
+                if dur > 0:
+                    node.dur = int(round(dur))
+                    node.credited = max(node.credited, int(min(pos, dur)))
+                if p > 0:
+                    node.p = max(node.p, min(p, 1.0))
+                pct = int(max(0.0, min(1.0, p)) * 100)
+                if pct >= last_pct[0] + 10:
+                    last_pct[0] = pct
+                    node.msg = f"第二方案真实播放中 {pct}%（{float(info.get('rate') or 0):g}×）"
+                    self.bus.info(node.msg, scope=acct.username, course=course.name, node=node.name)
+            except Exception:
+                pass
+
+        try:
+            res = prov.fallback_play(node, on_progress)  # type: ignore[attr-defined]
+        except Exception as e:  # noqa: BLE001
+            res = {"ok": False, "confirmed": False, "reason": f"{type(e).__name__}: {e}"}
+        if not isinstance(res, dict):
+            res = {"ok": False, "confirmed": False, "reason": "第二方案返回异常"}
+        if res.get("ok"):
+            node.p = 1.0
+            if node.dur:
+                node.credited = node.dur
+            node.fallback = "done"
+            self._mark_done(acct, course, node, 1.0)
+            node.msg = str(res.get("reason") or "第二方案已完成")
+            self.bus.success("第二方案完成：" + node.msg, scope=acct.username, course=course.name, node=node.name)
+            return True
+        why = str(res.get("reason") or "未知原因")
+        if self._stop.is_set() or why == "已停止":
+            node.state, node.fallback, node.via, node.next_at = IDLE, "", "", 0.0
+            node.msg = "第二方案已停止"
+            return False
+        node.state, node.fallback, node.via = FAILED, "failed", "studyflow"
+        node.next_at, node.finished_at = float("inf"), now()
+        node.msg = "第二方案失败：" + why
+        self.bus.error(node.msg, scope=acct.username, course=course.name, node=node.name)
+        return False
 
     def _discover(self, acct: Account) -> None:
         backoff = 5.0
@@ -169,8 +237,15 @@ class Engine:
             try:
                 nodes = build_nodes(prov, course, finished)
                 protected = [n for n in nodes if n.state != DONE and n.raw.get("protected")]
+                queued_fallback = 0
                 if protected:
                     for n in protected:
+                        if (not self.dry and acct.platform == "chaoxing" and getattr(prov, "playback_fallback", False)
+                                and bool(getattr(self.cfg, "cx_fallback", True)) and not n.raw.get("is_audio")):
+                            n.fallback = "queued"
+                            n.msg = "第一方案不支持防快进视频（ff_1），已排队第二方案：StudyFlow 倍速真实播放"
+                            queued_fallback += 1
+                            continue
                         n.state, n.msg, n.finished_at = (
                             FAILED, "防快进视频，当前协议无法加速，需真实播放/官方客户端", now())
                 with self._lock:
@@ -180,7 +255,12 @@ class Engine:
                 tag = (f"已完成，{len(nodes)} 节跳过" if finished
                        else f"{len(nodes)} 节，进度 {course.progress*100:.0f}%")
                 if protected:
-                    tag += f"；防快进 {len(protected)} 节已跳过"
+                    if queued_fallback == len(protected):
+                        tag += f"；防快进 {queued_fallback} 节转第二方案真实播放"
+                    elif queued_fallback:
+                        tag += f"；防快进 {queued_fallback} 节转第二方案，{len(protected) - queued_fallback} 节跳过"
+                    else:
+                        tag += f"；防快进 {len(protected)} 节已跳过"
                 self.bus.info(f"《{course.name}》{tag}", scope=acct.username)
             except (Transport, ProviderError) as e:
                 with self._lock:
@@ -272,6 +352,20 @@ class Engine:
         node.locks += 1; node.state, node.msg = LOCKED, "未解锁"
         node.next_at = ts + lock_delay(node.locks)
 
+    def _on_locked(self, acct: Account, course: Course, node: Node, prov: Provider, err: Locked,
+                   ts: float, announce: bool = False) -> None:
+        msg = str(err or "未解锁")
+        if self._fallback_available(acct, node, prov) and any(k in msg for k in ("拿不到 dtoken", "状态异常")):
+            self.bus.warn(f"第一方案被拦截（{msg}），自动切换第二方案", scope=acct.username,
+                          course=course.name, node=node.name)
+            self._run_fallback(acct, course, node, prov, msg)
+            return
+        first = node.locks == 0
+        self._mark_locked(node, ts)
+        if announce and first:
+            self.bus.info(f"《{course.name}》{node.name} 未解锁，转入退避",
+                          scope=acct.username, course=course.name, node=node.name)
+
     def _step(self, acct: Account, course: Course, node: Node) -> None:
         prov, ts = self._provider(acct), now()
         burst = prov.pace_mode == "burst"
@@ -282,6 +376,9 @@ class Engine:
             batch_delay = float(getattr(prov, "batch_delay", 0.0) or 0.0)
             if batch_delay:
                 if node.raw.get("protected"):
+                    if self._fallback_available(acct, node, prov):
+                        self._run_fallback(acct, course, node, prov, "防快进视频 ff_1：第一方案协议上报不通过")
+                        return
                     node.state, node.msg, node.finished_at = (
                         FAILED, "防快进视频，当前协议无法加速，需真实播放/官方客户端", now())
                     self.bus.warn(f"《{course.name}》{node.name} 是防快进视频，已跳过", **where)
@@ -289,9 +386,8 @@ class Engine:
                 if node.state in (IDLE, LOCKED) or not node.opened_at:
                     try:
                         prog = prov.inspect(ref)
-                    except Locked:
-                        first = node.locks == 0; self._mark_locked(node, ts)
-                        if first: self.bus.info(f"《{course.name}》{node.name} 未解锁，转入退避", **where)
+                    except Locked as e:
+                        self._on_locked(acct, course, node, prov, e, ts, announce=True)
                         return
                     node.raw.update(ref.raw)
                     node.p = prog.p
@@ -311,12 +407,19 @@ class Engine:
                 res = prov.report(ref, node.sid, node.dur)
                 node.raw.update(ref.raw)
                 if res.code != 0:
+                    if self._fallback_available(acct, node, prov):
+                        self._run_fallback(acct, course, node, prov, f"协议上报被拒：{res.msg or '未知响应'}")
+                        return
                     return self._fail(acct, course, node, res.msg or "上报被拒")
                 node.sid, node.credited, node.msg = res.sid or node.sid, max(node.credited, node.dur), res.msg
                 if res.done:
                     return self._mark_done(acct, course, node, 1.0)
                 node.finish_checks += 1
                 if node.finish_checks >= 3:
+                    if self._fallback_available(acct, node, prov):
+                        self._run_fallback(acct, course, node, prov,
+                                           f"满时长上报未返回 isPassed：{res.msg or '平台未判定完成'}")
+                        return
                     return self._fail(acct, course, node, f"满时长上报未返回 isPassed：{res.msg or '平台未判定完成'}")
                 node.next_at = ts + batch_delay
                 self.bus.warn(f"未收线，{batch_delay:.0f} 秒后再报一次", **where)
@@ -325,9 +428,8 @@ class Engine:
             if node.state in (IDLE, LOCKED) or not node.opened_at:
                 try:
                     prog = prov.inspect(ref)
-                except Locked:
-                    first = node.locks == 0; self._mark_locked(node, ts)
-                    if first: self.bus.info(f"《{course.name}》{node.name} 未解锁，转入退避", **where)
+                except Locked as e:
+                    self._on_locked(acct, course, node, prov, e, ts, announce=True)
                     return
                 node.raw.update(ref.raw)
                 node.p = prog.p
@@ -367,24 +469,31 @@ class Engine:
             if not node.dur or near_target or past_end:
                 try:
                     prog = prov.inspect(ref)
-                except Locked:
-                    return self._mark_locked(node, ts)
+                except Locked as e:
+                    self._on_locked(acct, course, node, prov, e, ts)
+                    return
                 node.raw.update(ref.raw)
                 node.p = prog.p
                 reached = prog.done or (not burst and prog.p >= self._target)
                 if reached:
                     return self._mark_done(acct, course, node, prog.p)
                 if past_end and not near_target:
+                    if self._fallback_available(acct, node, prov):
+                        self._run_fallback(acct, course, node, prov, "服务端未确认完成，可能被限速")
+                        return
                     return self._fail(acct, course, node, "服务端未确认完成，可能被限速")
                 if near_target:
                     node.finish_checks += 1
                     if burst and node.finish_checks >= 8:
+                        if self._fallback_available(acct, node, prov):
+                            self._run_fallback(acct, course, node, prov, "上报到满时长仍未收到 isPassed")
+                            return
                         return self._fail(acct, course, node, "上报到满时长仍未收到 isPassed")
                     node.next_at = ts + min(2.0 * (2 ** min(node.finish_checks - 1, 3)), 15.0)
                     return
             node.next_at = ts + gap
-        except Locked:
-            self._mark_locked(node, ts)
+        except Locked as e:
+            self._on_locked(acct, course, node, prov, e, ts)
         except (Transport, ProviderError) as e:
             self._fail(acct, course, node, str(e))
         except Exception as e:  # noqa: BLE001
@@ -410,6 +519,13 @@ class Engine:
 
     def _fail(self, acct: Account, course: Course, node: Node, msg: str) -> None:
         node.fails, node.msg = node.fails + 1, msg
+        if self._fallback_available(acct, node):
+            blocked = any(k in msg for k in ("HTTP 403", "HTTP 401", "状态异常", "isPassed", "上报被拒", "风控"))
+            if node.fails >= MAX_FAILS or blocked:
+                self.bus.warn(f"第一方案失败（{msg}），自动切换第二方案", scope=acct.username,
+                              course=course.name, node=node.name)
+                self._run_fallback(acct, course, node, self._provider(acct), msg)
+                return
         if node.fails >= MAX_FAILS:
             node.state, node.next_at = FAILED, float("inf")
             return self.bus.error(f"连续失败 {node.fails} 次，放弃：{msg}",
@@ -422,6 +538,7 @@ class Engine:
             for acct, course, node in self.items:
                 if node.id == node_id:
                     node.state, node.fails, node.locks, node.next_at, node.msg = IDLE, 0, 0, 0.0, ""
+                    node.fallback, node.via, node.finished_at = "", "", 0.0
                     self.bus.info("手动重试", scope=acct.username, course=course.name, node=node.name)
                     return {"ok": True}
         return {"ok": False, "error": "未找到节点"}
