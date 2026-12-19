@@ -4,7 +4,9 @@
     "poll": 1.0,
     "report": 20.0,
     "concurrency": 8,
-    "autostart": false
+    "autostart": false,
+    "cx_fallback": true,
+    "cx_fallback_rate": 8.0
   },
   "accounts": [
     {
