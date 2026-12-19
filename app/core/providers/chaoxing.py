@@ -114,6 +114,7 @@ class ChaoxingProvider(Provider):
     key = "chaoxing"
     label = "学习通 / 超星（泛雅）"
     pace_mode = "burst"
+    playback_fallback = True   # 第二方案：协议被拦截时切到真实浏览器 + StudyFlow 倍速守护
     needs_base_url = False
     needs_school_id = False
     target_default = 0.95
@@ -132,6 +133,11 @@ class ChaoxingProvider(Provider):
         self._cards_cache: dict[int, list[dict[str, Any]]] = {}
         self._chapter_cache: dict[int, list[tuple[int, str]]] = {}
         self._course_cache: dict[int, dict[str, Any]] = {}
+        self._fallback_lock = threading.Lock()
+        self.fallback_enabled = True
+        self.fallback_speed = 8.0
+        self.fallback_confirm_wait = 30.0
+        self._fallback_urls: dict[int, str] = {}
         # 扫码登录保存下来的会话：cookie 串直接复用，不用再走密码登录
         session = str(account.get("session") or "").strip()
         if session:
@@ -539,10 +545,14 @@ class ChaoxingProvider(Provider):
             raise ProviderError(f"任务点拉取失败：{errors[0]}")
         out: list[NodeRef] = []
         for kid, chapter_name in chapters:
+            video_seq = 0
             for att in results.get(kid, []):
                 raw = self._build_raw(att, course_id, clazz_id, cpi, kid)
                 if raw is None:
                     continue
+                if not raw.get("is_audio"):
+                    raw["seq"] = video_seq       # 该章节中第几个可见 <video>，第二方案按此选片
+                    video_seq += 1
                 prop = att.get("property") or {}
                 name = urllib.parse.unquote(str(prop.get("name") or prop.get("title") or raw["object_id"]))
                 aid = att.get("aid")
@@ -590,6 +600,67 @@ class ChaoxingProvider(Provider):
                         raw[k] = fresh[k]
                     raw["touched"] = False
                 return
+
+    # --- 第二方案：真实播放兜底 --------------------------------------
+    def _browser_cookies(self) -> dict[str, str]:
+        with self._cookie_lock:
+            return dict(self.cookies)
+
+    def playback_url(self, node: NodeRef) -> str:
+        """给第二方案浏览器打开的学习通章节地址（带 enc/openc，失败时退回无 enc）。"""
+        raw = node.raw
+        try:
+            kid = int(raw.get("knowledge_id") or 0)
+        except (TypeError, ValueError):
+            kid = 0
+        if kid in self._fallback_urls:
+            return self._fallback_urls[kid]
+        if not kid or not raw.get("course_id") or not raw.get("clazz_id") or not raw.get("cpi"):
+            return ""
+        oldenc = openc = ""
+        try:
+            mid = (f"{MOOC1}/visit/stucoursemiddle?courseid={raw['course_id']}"
+                   f"&clazzid={raw['clazz_id']}&cpi={raw['cpi']}&ismooc2=1")
+            mid_html = self._request(mid, referer="https://mooc2-ans.chaoxing.com/visit/interaction")
+            oldenc = _hidden_value(mid_html, "oldenc")
+            openc = _hidden_value(mid_html, "openc")
+        except (Transport, ProviderError):
+            pass
+        q = {"chapterId": kid, "courseId": raw["course_id"], "clazzid": raw["clazz_id"],
+             "cpi": raw["cpi"], "mooc2": "1"}
+        if oldenc:
+            q["enc"] = oldenc
+        if openc:
+            q["openc"] = openc
+        # 真实播放走 App UA 无法复用桌面版页面；这里仅负责取旧enc，页面请求由 Edge 自己发。
+        url = f"{MOOC1}/mycourse/studentstudy?{urllib.parse.urlencode(q)}"
+        self._fallback_urls[kid] = url
+        return url
+
+    def fallback_confirmed(self, node: NodeRef) -> bool:
+        """强制刷新章节卡片，以服务端返回的 isPassed 为准。"""
+        raw = node.raw
+        self._refresh_attachment(node)
+        return bool(raw.get("passed"))
+
+    def fallback_play(self, node: NodeRef, on_progress: Any = None) -> dict[str, Any]:
+        """同步执行第二方案；由调度线程调用，同一账号的多个回退串行，避免多个播放器抢焦点。"""
+        from .chaoxing_fallback import run_playback_fallback
+
+        if self._stop is not None:
+            while not self._fallback_lock.acquire(timeout=0.5):
+                if self._stop.is_set():
+                    return {"ok": False, "confirmed": False, "reason": "已停止"}
+        else:
+            self._fallback_lock.acquire()
+        try:
+            if self._stop is not None and self._stop.is_set():
+                return {"ok": False, "confirmed": False, "reason": "已停止"}
+            headless = bool(getattr(self, "fallback_headless", False))
+            return run_playback_fallback(self, node, on_progress=on_progress, stop_event=self._stop,
+                                         headless=headless)
+        finally:
+            self._fallback_lock.release()
 
     # --- 进度 ---------------------------------------------------------
     def _status(self, node: NodeRef) -> dict[str, Any]:
