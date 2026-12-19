@@ -133,7 +133,8 @@ def api_config(body: dict[str, Any] | None = None) -> dict[str, Any]:
     if body:
         g = body.get("global")
         if isinstance(g, dict):
-            for k in ("target", "poll", "report", "concurrency", "autostart"):
+            for k in ("target", "poll", "report", "concurrency", "autostart",
+                      "cx_fallback", "cx_fallback_rate"):
                 if k in g: st.cfg.global_cfg[k] = g[k]
         if isinstance(body.get("accounts"), list):
             st.cfg.set_accounts(_resolve_qr_accounts(body["accounts"]))
