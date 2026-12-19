@@ -13,6 +13,8 @@ import time
 from typing import Any, Callable
 
 from ..store import PROFILE_DIR
+from ..captcha import get_captcha_ocr
+from .captcha_browser import BrowserCaptchaAssistant
 
 # StudyFlow 0.2.0 guard.js 的主世界守护逻辑（原样内嵌，便于 PyInstaller 单文件打包）。
 # 高于 2x 时页面脚本读取 playbackRate/defaultPlaybackRate 得到 1，站点自己的回写与 pause 被忽略。
@@ -185,7 +187,8 @@ def run_playback_fallback(provider: Any, node: Any, *, on_progress: Callable[[di
     args = ["--autoplay-policy=no-user-gesture-required", "--no-first-run",
             "--disable-features=msEdgeSidebarV2", "--disable-session-crashed-bubble"]
     result: dict[str, Any] = {"ok": False, "confirmed": False, "reason": "第二方案未开始",
-                              "speed": rate, "watched": 0.0, "duration": duration_hint}
+                              "speed": rate, "watched": 0.0, "duration": duration_hint,
+                              "captcha_attempts": 0, "captcha_solved": 0}
     with sync_playwright() as pw:
         ctx = None
         page = None
@@ -197,10 +200,13 @@ def run_playback_fallback(provider: Any, node: Any, *, on_progress: Callable[[di
             _add_cookies(ctx, getattr(provider, "_browser_cookies", lambda: {})() or {})
             page = ctx.new_page()
             page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            _captcha_logger = (lambda msg: on_progress({"event": "captcha", "message": msg})) if on_progress else None
+            captcha = BrowserCaptchaAssistant(get_captcha_ocr(), logger=_captcha_logger)
             # 等待可见 <video> 出现（页面脚本/iframe 懒加载）
             found = None
             deadline = time.monotonic() + 30.0
             while time.monotonic() < deadline and not stopped():
+                captcha.tick(page)
                 found = _locate(page, ordinal)
                 if found:
                     break
@@ -223,6 +229,7 @@ def run_playback_fallback(provider: Any, node: Any, *, on_progress: Callable[[di
             # 等元数据，最多 20 秒
             meta_deadline = time.monotonic() + 20.0
             while time.monotonic() < meta_deadline and not stopped():
+                captcha.tick(page)
                 st0 = frame.evaluate(_READ_JS)
                 if st0 and (st0.get("readyState", 0) >= 1 or st0.get("duration", 0) > 0):
                     if st0.get("duration", 0) > 0:
@@ -245,6 +252,7 @@ def run_playback_fallback(provider: Any, node: Any, *, on_progress: Callable[[di
             stalled_reason = ""
             while time.monotonic() < hard_deadline and not stopped():
                 page.wait_for_timeout(500)
+                captcha.tick(page)
                 if time.monotonic() - last_reassert >= 0.8:
                     try:
                         frame.evaluate(_REASSERT_JS, rate)
@@ -285,6 +293,7 @@ def run_playback_fallback(provider: Any, node: Any, *, on_progress: Callable[[di
                 frame.evaluate(_CLEANUP_JS)
             except Exception:
                 pass
+            result["captcha_attempts"], result["captcha_solved"] = captcha.attempts, captcha.solved
             result["playback_wall"] = round(time.monotonic() - play_started_at, 2)
             if stopped():
                 result["reason"] = "已停止"
