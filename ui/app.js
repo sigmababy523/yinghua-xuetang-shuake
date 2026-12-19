@@ -399,6 +399,26 @@ $('optConc').addEventListener('change', (e) => {
     } catch (err) { toast('改并发失败：' + err.message, 'error'); }
   }, 120);
 });
+function paintCxRate(v) {
+  const el = $('optCxRate');
+  if (!el) return;
+  const n = Math.min(8, Math.max(1, Math.round((Number(v) || 8) * 4) / 4));
+  el.value = String(n); $('valCxRate').textContent = `${n}×`;
+  el.style.setProperty('--fill', ((n - 1) / 7) * 100 + '%');
+}
+async function saveCxFallback() {
+  const enabled = !!($('optCxFallback') && $('optCxFallback').checked);
+  const rate = Math.min(8, Math.max(1, Number($('optCxRate').value) || 8));
+  try {
+    S.cfg = await api('/api/config', { global: { cx_fallback: enabled, cx_fallback_rate: rate } });
+    toast(enabled ? `学习通第二方案已开启 · 回退 ${rate}×` : '学习通第二方案已关闭', 'ok');
+  } catch (err) { toast('保存学习通第二方案失败：' + err.message, 'error'); }
+}
+if ($('optCxFallback')) $('optCxFallback').addEventListener('change', saveCxFallback);
+if ($('optCxRate')) {
+  $('optCxRate').addEventListener('input', (e) => paintCxRate(Number(e.target.value)));
+  $('optCxRate').addEventListener('change', saveCxFallback);
+}
 function setSheet(id, open, refresh = false) {
   const el = $(id);
   if (!el) return;
@@ -422,6 +442,8 @@ async function loadConfig() {
     const cfg = S.cfg = await api('/api/config');
     $('aboutText').textContent = `${cfg.app.name} v${cfg.app.version} · 配置 ${cfg.paths.base}`;
     paintConc(Number((cfg.global || {}).concurrency || 8));
+    if ($('optCxFallback')) $('optCxFallback').checked = (cfg.global || {}).cx_fallback !== false;
+    paintCxRate(Number((cfg.global || {}).cx_fallback_rate || 8));
     const urls = [...new Set((cfg.accounts || []).map((a) => a.base_url).filter(Boolean))];
     $('urlList').innerHTML = urls.map((u) => `<option value="${esc(u)}"></option>`).join('');
     renderChips();
