@@ -19,8 +19,9 @@ CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 LOG_DIR, REPORT_DIR = os.path.join(BASE_DIR, "logs"), os.path.join(BASE_DIR, "reports")
 LOG_PATH = os.path.join(LOG_DIR, "app.log")
 PROFILE_DIR = os.path.join(BASE_DIR, ".profile")
-APP_NAME, APP_VERSION = "学习通和英华刷课工具", "2.4.0"
-DEFAULT_GLOBAL: dict[str, Any] = {"target": 0.92, "poll": 1.0, "report": 20.0, "concurrency": 8, "autostart": False}
+APP_NAME, APP_VERSION = "学习通和英华刷课工具", "2.5.0"
+DEFAULT_GLOBAL: dict[str, Any] = {"target": 0.92, "poll": 1.0, "report": 20.0, "concurrency": 8, "autostart": False,
+                                 "cx_fallback": True, "cx_fallback_rate": 8.0}
 
 
 class _BLOB(ctypes.Structure):
@@ -165,6 +166,12 @@ class Config:
     def report(self) -> float: return self._num("report", 20.0, float, 5.0, 120.0)
     @property
     def concurrency(self) -> int: return self._num("concurrency", 8, int, 1, 99)
+    @property
+    def cx_fallback(self) -> bool:
+        value = self.global_cfg.get("cx_fallback", True)
+        return value if isinstance(value, bool) else str(value).strip().lower() not in ("0", "false", "off", "no", "")
+    @property
+    def cx_fallback_rate(self) -> float: return self._num("cx_fallback_rate", 8.0, float, 1.0, 8.0)
 
     def public_accounts(self) -> list[dict[str, Any]]:
         """密码回明文：界面要用它填输入框（圆点 + 眼睛切换）。"""
