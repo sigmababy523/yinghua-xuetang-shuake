@@ -3,7 +3,7 @@
 from __future__ import annotations
 from typing import Any
 
-from .base import (AuthFailed, Locked, NodeRef, Progress, Provider, ProviderError,
+from .base import (AuthFailed, CaptchaRequired, Locked, NodeRef, Progress, Provider, ProviderError,
                    Report, Transport)
 from .chaoxing import ChaoxingProvider
 from .yinghua import YinghuaProvider
@@ -33,6 +33,6 @@ def platform_choices() -> list[dict[str, Any]]:
     return out
 
 
-__all__ = ["AuthFailed", "Locked", "NodeRef", "Progress", "Provider", "ProviderError",
+__all__ = ["AuthFailed", "CaptchaRequired", "Locked", "NodeRef", "Progress", "Provider", "ProviderError",
            "Report", "Transport", "REGISTRY", "DEFAULT_PLATFORM", "make_provider",
            "platform_choices", "ChaoxingProvider", "YinghuaProvider"]
