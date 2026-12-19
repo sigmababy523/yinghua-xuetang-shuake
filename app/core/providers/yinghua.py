@@ -8,10 +8,10 @@
 from __future__ import annotations
 from typing import Any
 
-from ..platform import (LOCK_CODE, AuthFailed as _AuthFailed, Locked as _Locked,
+from ..platform import (LOCK_CODE, AuthFailed as _AuthFailed, CaptchaRequired as _CaptchaRequired, Locked as _Locked,
                         Platform, PlatformError as _PlatformError,
                         Transport as _Transport, progress_of)
-from .base import (AuthFailed, Locked, NodeRef, Progress, Provider, ProviderError,
+from .base import (AuthFailed, CaptchaRequired, Locked, NodeRef, Progress, Provider, ProviderError,
                    Report, Transport)
 
 
@@ -48,6 +48,8 @@ class YinghuaProvider(Provider):
     def courses(self) -> list[dict[str, Any]]:
         try:
             raw = self.api.courses()
+        except _CaptchaRequired as e:
+            raise CaptchaRequired(str(e)) from e
         except _Transport as e:
             raise Transport(str(e)) from e
         except _PlatformError as e:
@@ -87,6 +89,8 @@ class YinghuaProvider(Provider):
             data = self.api.node_info(node.raw.get("node_id") or node.id)
         except _Locked as e:
             raise Locked(str(e)) from e
+        except _CaptchaRequired as e:
+            raise CaptchaRequired(str(e)) from e
         except _Transport as e:
             raise Transport(str(e)) from e
         except _PlatformError as e:
@@ -97,6 +101,8 @@ class YinghuaProvider(Provider):
     def open(self, node: NodeRef, base: int) -> int:
         try:
             code, msg, sid = self.api.submit(node.raw.get("node_id") or node.id, 0, base)
+        except _CaptchaRequired as e:
+            raise CaptchaRequired(str(e)) from e
         except _Transport as e:
             raise Transport(str(e)) from e
         except _PlatformError as e:
@@ -110,6 +116,8 @@ class YinghuaProvider(Provider):
     def report(self, node: NodeRef, sid: int, want: int) -> Report:
         try:
             code, msg, sid2 = self.api.submit(node.raw.get("node_id") or node.id, sid, want)
+        except _CaptchaRequired as e:
+            raise CaptchaRequired(str(e)) from e
         except _Transport as e:
             raise Transport(str(e)) from e
         except _PlatformError as e:
