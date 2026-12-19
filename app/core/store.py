@@ -19,7 +19,7 @@ CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 LOG_DIR, REPORT_DIR = os.path.join(BASE_DIR, "logs"), os.path.join(BASE_DIR, "reports")
 LOG_PATH = os.path.join(LOG_DIR, "app.log")
 PROFILE_DIR = os.path.join(BASE_DIR, ".profile")
-APP_NAME, APP_VERSION = "学习通和英华刷课工具", "2.5.0"
+APP_NAME, APP_VERSION = "学习通和英华刷课工具", "2.6.0"
 DEFAULT_GLOBAL: dict[str, Any] = {"target": 0.92, "poll": 1.0, "report": 20.0, "concurrency": 8, "autostart": False,
                                  "cx_fallback": True, "cx_fallback_rate": 8.0}
 
