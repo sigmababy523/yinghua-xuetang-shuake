@@ -48,6 +48,7 @@ def build(onedir: bool = False, clean: bool = True, name: str = '学习通和英
         "--hidden-import", "pythonnet",
         "--collect-submodules", "webview",
         "--collect-submodules", "pystray",
+        "--collect-submodules", "playwright",
         # 这些是没被用到的重依赖，剔掉能省十几兆
         "--exclude-module", "tkinter",
         "--exclude-module", "matplotlib",
