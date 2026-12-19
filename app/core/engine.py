@@ -9,7 +9,7 @@ from .events import EventBus
 from .loader import build_nodes, course_from_raw
 from .models import (DONE, DONE_STATE, FAILED, IDLE, LOCKED, OPENING, RUNNING,
                      Account, Course, Node, Stats, now)
-from .providers import (REGISTRY, AuthFailed, Locked, NodeRef, Progress, Provider,
+from .providers import (REGISTRY, AuthFailed, CaptchaRequired, Locked, NodeRef, Progress, Provider,
                         ProviderError, Transport, make_provider)
 from .store import Config
 
@@ -159,6 +159,11 @@ class Engine:
 
         def on_progress(info: dict[str, Any]) -> None:
             try:
+                if info.get("event") == "captcha":
+                    text = str(info.get("message") or "已识别并提交图形验证码")
+                    node.msg = "第二方案 · " + text
+                    self.bus.warn(node.msg, scope=acct.username, course=course.name, node=node.name)
+                    return
                 dur, pos, p = float(info.get("duration") or 0), float(info.get("time") or 0), float(info.get("progress") or 0)
                 if dur > 0:
                     node.dur = int(round(dur))
@@ -494,6 +499,10 @@ class Engine:
             node.next_at = ts + gap
         except Locked as e:
             self._on_locked(acct, course, node, prov, e, ts)
+        except CaptchaRequired as e:
+            node.state, node.fallback, node.finished_at, node.next_at = FAILED, "captcha_skipped", now(), float("inf")
+            node.msg = f"人机验证已跳过：{e}"
+            self.bus.warn(f"《{course.name}》{node.name} {node.msg}", scope=acct.username, course=course.name, node=node.name)
         except (Transport, ProviderError) as e:
             self._fail(acct, course, node, str(e))
         except Exception as e:  # noqa: BLE001
