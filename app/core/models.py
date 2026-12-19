@@ -33,6 +33,8 @@ class Node:
     msg: str = ""
     in_flight: bool = False
     finished_at: float = 0.0
+    fallback: str = ""       # 学习通第二方案："" | queued | running | done | failed
+    via: str = ""            # "" | protocol | studyflow
 
     def elapsed(self, ts: float | None = None) -> float:
         return max((ts or now()) - self.opened_at, 0.0) if self.opened_at else 0.0
@@ -60,7 +62,7 @@ class Node:
         return {"id": self.id, "name": self.name, "chapter": self.chapter, "state": self.state,
                 "p": round(self.ratio(ts), 4), "sp": round(self.p, 4), "dur": self.dur, "sid": self.sid,
                 "credited": self.credited, "elapsed": int(self.elapsed(ts)), "locks": self.locks,
-                "fails": self.fails, "msg": self.msg}
+                "fails": self.fails, "msg": self.msg, "fallback": self.fallback, "via": self.via}
 
 
 @dataclass
