@@ -86,6 +86,19 @@
         <p class="note">改了立刻生效，从下一节开始按新值调度；已经在跑的那几节不受影响。</p>
       </section>
       <section class="block">
+        <h3>学习通 · 第二方案（StudyFlow 倍速真实播放）</h3>
+        <p class="note"><b>只影响学习通账号的纯视频任务；英华不走此通道。</b>原有协议上报仍是第一方案。只有第一方案被拦截（防快进 <code>ff_1</code>、上报被拒、未返回 <code>isPassed</code> 或连续失败）时，才自动切到第二方案：用真实 Edge 打开章节，写入 StudyFlow 的倍速守护真实播放，以学习通页面自己的心跳计时，播完后向服务端刷新确认。</p>
+        <div class="tools">
+          <label class="acc-on"><input type="checkbox" id="optCxFallback" checked> 启用第二方案自动兜底</label>
+        </div>
+        <div class="speed">
+          <label for="optCxRate">回退倍速</label>
+          <input type="range" id="optCxRate" min="1" max="8" step="0.25" value="8" aria-describedby="cxFallbackHelp">
+          <output id="valCxRate" for="optCxRate">8×</output>
+        </div>
+        <p class="note" id="cxFallbackHelp">第二方案默认 8×：高于 2× 时 StudyFlow 守护让站点脚本读到 1×、忽略其回速与暂停，视频真实加速播放。2× 以上可能被服务端风控/防快进判定不认账；播完但服务端未确认时任务会标失败并提示，不会伪造通过。首次需要本机安装 playwright 与 Microsoft Edge。</p>
+      </section>
+      <section class="block">
         <h3>工具</h3>
         <div class="tools"><button class="btn" id="btnScan">只读扫描</button><button class="btn" id="btnExport">导出报告</button></div>
         <p class="note">只读扫描只登录并列出每门课还剩几节、锁住几节，不提交任何学时；导出报告把当前状态写成 reports 下的 JSON 和 CSV。</p>
